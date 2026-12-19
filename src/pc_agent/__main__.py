@@ -62,16 +62,17 @@ def _harden_stream(stream: TextIO) -> None:
 
 
 def run_orb() -> int:
-    """Floating-orb entry point (Phase 2, Sprint 2.1, task S1).
+    """Floating-orb entry point (S1 routing contract; S2 lifecycle behind it).
 
-    S1 establishes the routing contract only: ``pc-agent --orb`` reaches
-    this callable, which reports the event and returns an exit code. The
-    application lifecycle and single-instance handling (S2) and the orb
-    window itself (S4) are deliberately absent here and plug in behind
-    this entry point in their own tasks (ADR-004).
+    S1 established that ``pc-agent --orb`` reaches this callable (ADR-004).
+    S2 fills the body with the application lifecycle: single-instance
+    election, QApplication event loop and signal-driven shutdown
+    (ADR-006). The import stays lazy so non-orb CLI paths never load Qt.
     """
     structlog.get_logger("pc_agent.orb").info("orb_entry_reached")
-    return 0
+    from pc_agent.ui.application import run_orb_application
+
+    return run_orb_application()
 
 
 def main(argv: list[str] | None = None) -> int:

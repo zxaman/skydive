@@ -19,16 +19,20 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 done) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 done) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Sprint 2.1 S2 — application lifecycle + single-instance (pending S1 review) |
+| **Next** | Sprint 2.1 — S2 awaiting review; next story per approved plan |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
 infrastructure, documentation and architectural decision records.
 
 **Phase 2 (Sprint 2.1) delivered so far:** PySide6-Essentials dependency with Qt
-import smoke tests (S0), `pc-agent --orb` entry-point routing (S1, ADR-004).
+import smoke tests (S0), `pc-agent --orb` entry-point routing (S1, ADR-004), and
+the single-instance election + application lifecycle for `--orb` (S2, ADR-006):
+first instance becomes the primary (Qt event loop, `QLocalServer` endpoint), a
+second instance delivers `show_orb` and exits without starting a GUI, OS-signal
+shutdown with clean teardown.
 
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
 automation, floating orb window (S4), voice.
@@ -92,7 +96,7 @@ hardcoded. Then:
 ```bat
 .venv\Scripts\pc-agent --version
 .venv\Scripts\pc-agent
-.venv\Scripts\pc-agent --orb     :: Phase 2 S1: orb entry point (window arrives in S4)
+.venv\Scripts\pc-agent --orb     :: Phase 2 S2: single-instance orb lifecycle (window in S4)
 .venv\Scripts\pytest          :: available with --dev
 ```
 
@@ -123,7 +127,7 @@ pip install -e ".[dev]"
 
 pc-agent --version                 # print version
 pc-agent                           # initialize config + logging, report readiness
-pc-agent --orb                     # Phase 2 S1: orb entry point (routing only)
+pc-agent --orb                     # Phase 2 S2: single-instance orb (window in S4)
 python -m pc_agent                 # equivalent module form
 ```
 
@@ -136,7 +140,7 @@ python -m pc_agent                 # equivalent module form
 | `pytest` | Run unit tests (Qt tests run headless via `QT_QPA_PLATFORM=offscreen`, set in `tests/conftest.py`) |
 | `pytest --cov=pc_agent` | Tests with coverage |
 | `pc-agent` | Run the application entry point |
-| `pc-agent --orb` | Orb entry point (Phase 2 S1 — routing contract only; window in S4) |
+| `pc-agent --orb` | Orb entry point (Phase 2 S2 — single-instance primary/secondary lifecycle; window in S4) |
 
 ## Configuration
 

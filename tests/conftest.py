@@ -25,3 +25,24 @@ def isolated_config_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
     for key in [k for k in os.environ if k.startswith("PC_AGENT_")]:
         monkeypatch.delenv(key, raising=False)
     yield tmp_path
+
+
+@pytest.fixture(autouse=True)
+def orb_test_isolation(isolated_config_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """S2: unique local endpoint per test + non-blocking event-loop seam.
+
+    - ``PC_AGENT_ORB_SOCKET`` isolates every test from a real running orb
+      and from other tests (the PC_AGENT_* prefix means the fixture above
+      must run first — declared as a dependency for ordering).
+    - ``_exec_event_loop`` is stubbed so ``run_orb_application()`` never
+      blocks unit tests in ``app.exec()`` (real loop runs in the
+      integration tests, which are separate processes).
+    """
+    import uuid
+
+    monkeypatch.setenv(
+        "PC_AGENT_ORB_SOCKET", f"pc-agent-orb-t-{uuid.uuid4().hex}"
+    )
+    import pc_agent.ui.application as orb_app
+
+    monkeypatch.setattr(orb_app, "_exec_event_loop", lambda app: 0)

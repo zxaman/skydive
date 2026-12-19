@@ -1,0 +1,195 @@
+# ADR-006: Single-instance election and orb application lifecycle
+
+- **Status:** Accepted
+- **Date:** 2026-12-19
+- **Phase:** 2 — Floating AI Orb · Sprint 2.1 · task S2
+- **Supersedes/extends:** ADR-004 (entry point), ADR-005 (S1 spike: `run_orb` contract)
+- **Implements:** S2 plan Revision 4, decisions D1–D6, with platform
+  adaptations A–D below (measured Qt 6.12 behavior forces them)
+
+## Context
+
+S2 must make the orb a single-instance application: first launch becomes
+the primary (Qt event loop, owns a `QLocalServer` endpoint), a second
+launch must detect the primary, deliver a `show_orb` frame in under
+300 ms, and exit without ever starting a second GUI. Shutdown is
+OS-signals-only (D2: no production shutdown IPC). The plan's election
+flow (probe → listen → handle `AddressInUseError` as "endpoint in use")
+was written assuming standard POSIX socket semantics, where `bind()`
+fails with `EADDRINUSE` when a path exists.
+
+Spikes and implementation against **PySide6 6.12.1 on Linux** proved
+that assumption wrong, in ways that materially change the flow. All
+findings below were measured in this environment (inode-tracked
+reproducers, not documentation claims).
+
+## Measured Qt 6.12 facts (the reason for the adaptations)
+
+1. **`listen()` steals instead of failing.** With a path already
+   present — a *live* socket of a running primary, a stale socket, or a
+   regular file — `QLocalServer::listen()` unlinks the path and rebinds
+   it (verified: path inode 530518 → 530520 after the second listen).
+   `AddressInUseError` is returned only when the *unlink* itself fails
+   (e.g. directory permissions), never because the socket file exists.
+   A missing parent directory yields `HostNotFoundError`.
+   Consequence: the plan's "listen fails → endpoint in use → guarded
+   recovery" main branch is unreachable on POSIX, and a listen-first
+   flow would **silently delete a live primary's endpoint**.
+2. **`close()` and `~QLocalServer` blindly unlink the path.** Verified:
+   after process B stole the path from A, `A.close()` deleted *B's* file,
+   and garbage-collecting A's object did the same. A loser process
+   therefore must never destroy its `QLocalServer` object once it knows
+   it lost — or it removes the winner's live endpoint (violating the
+   plan's hardest rule).
+3. **Pre-app `listen()` permanently kills the `newConnection` signal.**
+   Calling `listen()`/`waitForNewConnection()` with no `QCoreApplication`
+   creates the accept notifier against a dispatcher that does not exist /
+   is destroyed (`QSocketNotifier: current thread's event dispatcher has
+   already been destroyed`); after the app is created the signal never
+   fires again (verified: signal accepts 0 with pre-app listen vs 1 with
+   post-app listen). The blocking `waitForNewConnection()` path keeps
+   working, but async frame delivery depends on the signal.
+4. **PySide6 6.12 `QLocalServer` has no error signal.** Only
+   `newConnection` exists (no `errorOccurred`); `serverError()` is
+   meaningful only after a *failed* `listen()` (success → `UnknownSocketError` = -1).
+   `SocketError` must be taken from `QAbstractSocket` (`QLocalServer.SocketError` does not exist; `from PySide6.QtNetwork import SocketError` raises ImportError).
+5. **Python OS-signal handlers do not run during `app.exec()`.**
+   PySide6's event loop does not pump Python signals on its own; a
+   SIGTERM sent to a running primary was ignored for >5 s until an
+   in-loop Python callback let the pending handler execute.
+6. **API quirks:** `waitForNewConnection()` returns the tuple
+   `(connected, timedOut)`; `waitForBytesWritten()` can return False
+   when the bytes were already flushed, so "delivered" is judged by
+   `bytesToWrite() == 0`; `QLocalSocket.LocalSocketError.name` gives the
+   reason string (`ConnectionRefusedError`, `ServerNotFoundError`, …);
+   a relative socket name is resolved by Qt to `/tmp/<name>` on Linux;
+   `socketDescriptor()` + `fstat` does **not** match the path's inode
+   (usable as an identity check); a read-only directory yields
+   `SocketAccessError`, not `AddressInUseError`.
+7. **`QSocketNotifier` warning:** pre-app socket operations print the
+   dispatcher warning above. Not globally suppressed (S2 constraint);
+   recorded here as an investigation item (see Windows-pending list).
+
+## Decisions
+
+1. **D1 — this ADR** documents the single-instance/lifecycle design and
+   the Qt 6.12 deviations.
+2. **D2 — OS signals only** for production shutdown: SIGINT/SIGTERM on
+   POSIX, SIGINT/SIGBREAK on Windows (via `_signal.SIGBREAK`). No
+   shutdown IPC frame exists in the protocol; tests may stop processes
+   externally.
+3. **D3 — `show_orb` handling:** allowlist `{show_orb}`; dispatch logs
+   `orb_show_orb_received` and calls the no-op `_on_show_orb` hook (real
+   window in S4). Unknown/invalid frames log `orb_message_invalid` with a
+   machine-readable `reason` (S2 AC7) and are never forwarded.
+4. **D4 — endpoint naming:** `pc-agent-orb-<uid>` on POSIX,
+   `pc-agent-orb-<SID>` on Windows (both < 92 chars; documented as
+   "documented" per plan R12), env override `PC_AGENT_ORB_SOCKET` for
+   tests. `socket_name()` resolves the platform id via
+   `getpass.getuser()`/`os.getuid()` or `ctypes.windll` SID.
+5. **D5 — layout:** `src/pc_agent/ui/single_instance.py` (protocol,
+   naming, probe, election, secondary send) and
+   `src/pc_agent/ui/application.py` (primary loop, wiring, signals,
+   lifecycle). Qt is imported lazily: `--version` and the CLI path stay
+   Qt-free (G7/S1 contract preserved: `type(app) is QCoreApplication`,
+   never `QApplication`, for secondaries).
+6. **D6 — tests:** `tests/integration/` package for real-process tests
+   (G10); unit tests for protocol, naming, election branches and
+   application lifecycle.
+
+### Platform adaptations (forced by the measurements)
+
+- **A — probe-first election (deviation from plan Rev 4's listen-first
+  flow).** `elect()` probes *before* any listen: `CONNECTED` → secondary
+  fast path (frame round-trip ≤300 ms, never listens, never removes);
+  `INCONCLUSIVE` → fail closed (`probe_inconclusive:<reason>`, no listen);
+  `STALE` → listen (Qt performs the physical stale removal itself) →
+  blocking ownership confirm → primary (`mode="primary"`) or downgrade to
+  secondary if a winner appeared. Because a live endpoint is probed as
+  `CONNECTED`, a running primary's socket is **never** listened on or
+  removed — the property the plan's rule 1 demanded, achieved without
+  relying on `bind()` failure (which cannot happen, fact 1).
+- **B — in-use branch shrinks to Guard-R, then post-app rebind.** With
+  probe-first, `listen()` fails only for non-in-use reasons (missing
+  directory → `not_in_use_no_recovery` fail-closed) or, in the
+  unlink→bind TOCTOU race, `AddressInUseError`. That rare branch keeps
+  the plan's Guard-R exactly: fresh probe (`CONNECTED` → secondary;
+  inconclusive → fail, no removal; stale → continue), endpoint identity
+  `(st_ino, st_size, st_mtime_ns)` unchanged, ≤1 `removeServer`, ≤1
+  retry, ownership confirm, machine-readable reason on every failure
+  (`stale_identity_changed`, `retry_probe_stale`, …). Windows: zero
+  recovery removals (`windows_stale_recovery_unsupported`), one re-probe
+  to detect a live winner (→ secondary). Additionally, because a
+  pre-app listen breaks async accepts (fact 3), `_run_primary` re-binds
+  the endpoint *after* `QApplication` construction (`close()` + `listen()`
+  on the same object) and then confirms ownership via the now-live
+  `newConnection` signal.
+- **C — loser-safe exits (fact 2).** Before any `close()`/destructor
+  can run, the primary re-verifies ownership: on Linux via `SO_PEERCRED`
+  on a test connection (peer PID vs `os.getpid()`), after rebind via the
+  signal-based confirm. A process that learns it lost yields by sending
+  `show_orb` to the winner and exiting through `os._exit()` (after
+  `logging.shutdown()`), which skips the blind-unlink destructors; a
+  mid-run loss sets `ownership_lost`, which makes teardown skip
+  `close()`/`removeServer()` and exits the same way. A periodic
+  ownership tick (every 2 s: connect, self-accept via `processEvents`,
+  compare `accept_count`) detects mid-run endpoint loss and quits with
+  reason `ownership_lost`.
+- **D — heartbeat for signal delivery (fact 5).** The primary runs a
+  200 ms `QTimer` with a no-op Python slot; pending SIGINT/SIGTERM/
+  SIGBREAK handlers execute at that eval-loop iteration. Verified: a
+  running primary exits `rc=0` with `orb_app_quit reason=signal:15`
+  within ~200 ms of SIGTERM.
+
+## Consequences
+
+- Primary lifecycle: `QApplication` (created only in the primary) →
+  heartbeat + ownership timers → event loop → idempotent teardown
+  (stop timers, close+remove only while `ownership_lost` is not set,
+  restore signal handlers) → `orb_app_quit` with `reason` and
+  `exit_code`. Exit codes: 0 normal (incl. delivered secondary), 1
+  election/send failure (fail-safe: never start a second GUI), 2
+  configuration errors (S1).
+- The plan's safety rules survive intact: live endpoints are never
+  removed by a prober (probe-first), removals are bounded and
+  evidence-guarded (Guard-R), Windows never removes in recovery, and
+  teardown only touches our own endpoint — now additionally protected
+  against Qt's blind-unlink semantics by C.
+- Protocol: JSON line ≤4096 bytes `{"v":1,"cmd":"show_orb"}`,
+  newline-terminated, allowlist `{show_orb}`, reasons as enumerated
+  strings (`oversize`, `malformed_json`, `not_object`, `bad_version`,
+  `unknown_cmd`).
+- Test surface: unit (protocol/naming/election/lifecycle/frame
+  dispatch/G9 Qt-free subprocess) + integration (G10 real-process
+  primary/secondary/signal/teardown/independent endpoint). The
+  `AddressInUse`/Guard-R branch is exercised through a scripted
+  `listen()` seam because it is unreachable naturally on Qt 6.12
+  (chmod-readonly yields `SocketAccessError`, fact 6).
+
+## Windows-pending list (explicitly out of S2 runtime validation)
+
+- No Windows execution here (no wine/cmd.exe; S2 constraint): endpoint
+  naming (SID via ctypes), SIGINT/SIGBREAK delivery, fail-closed
+  in-use behavior and secondary timing are code-reviewed only.
+- `SO_PEERCRED` is Linux-only; on Windows the pipe endpoint is
+  process-scoped (no path-unlink hazard), and C's confirm runs via the
+  signal-based check after rebind. macOS lacks `SO_PEERCRED` (it would
+  need `LOCAL_PEERCRED`); not a target platform, noted as a limitation.
+- The `QSocketNotifier: current thread's event dispatcher has already
+  been destroyed` warning (emitted by pre-app socket operations, fact 7)
+  remains an open investigation item for a later Windows run; no global
+  Qt-warning suppression was added (explicitly rejected in S2 scope).
+
+## Rejected alternatives
+
+- **Listen-first (plan Rev 4 as written):** unimplementable — listening
+  to "check" would unlink a live primary's endpoint (fact 1).
+- **`AddressInUseError` as the sole in-use signal:** unreachable except
+  in the unlink race; relying on it would miss every real conflict.
+- **`fstat(socketDescriptor())` as endpoint identity:** the fd and the
+  path report different inodes (fact 6); identity uses the path's
+  `(st_ino, st_size, st_mtime_ns)` instead.
+- **chmod-readonly directory to force `AddressInUse`:** yields
+  `SocketAccessError`; Guard-R is tested via the listen seam instead.
+- **Global Qt message-handler suppression for the notifier warning:**
+  rejected by scope; recorded for investigation.

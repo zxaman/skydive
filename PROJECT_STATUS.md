@@ -1,13 +1,13 @@
 # PC Agent — Project Status
 
-**Updated:** 2026-12-19 · **Stage:** Phase 2 — 🚧 **in progress** (Sprint 2.1 tasks **S0 ✅ merged, S1 complete — awaiting review**) · Phase 1 ✅ completed (Windows verified)
+**Updated:** 2026-12-19 · **Stage:** Phase 2 — 🚧 **in progress** (Sprint 2.1 tasks **S0 ✅ merged, S1 complete — awaiting review, S2 complete — awaiting review**) · Phase 1 ✅ completed (Windows verified)
 
 ## Milestones and phases
 
 | # | Milestone | Phase | Scope | Status |
 |---|---|---|---|---|
 | 1 | Foundation | **Phase 1 — Core foundation** | Python architecture, project structure, dependencies, configuration, logging, testing | ✅ **Completed — verified on Windows** |
-| 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | 🟡 **In progress — Sprint 2.1 (S0 + S1 done)** |
+| 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | 🟡 **In progress — Sprint 2.1 (S0 + S1 + S2 done)** |
 | 2 | AI intelligence | Phase 3 — LLM integration | Ollama, Nemotron/cloud adapters, model selection, multilingual understanding, tool calling | ⬜ Not started |
 | 2 | AI intelligence | Phase 4 — Agent brain | Intent recognition, planning, tool registry, context, orchestration, hybrid autonomy | ⬜ Not started |
 | 3 | Computer control | Phase 5 — Mouse & keyboard engine | Input control, natural speed, window management, Windows UIA | ⬜ Not started |
@@ -67,12 +67,14 @@ execution). Phase 1 is therefore marked **completed**.
 
 | Item | Notes |
 |---|---|
-| Phase 2 approval | Blocked on user approval (per agreement) — Phase 1 has no remaining blockers |
+| S2 review | Material deviation from plan Revision 4 (probe-first election, see ADR-006) awaiting user review before S3+ |
 | CI pipeline (GitHub Actions) | Not in Phase 1 scope list; recommended for Phase 2 start |
 | Windows-native items for Phase 2 | Tray, global hotkeys and DPI behaviour still need verification on Windows during Phase 2 |
 | Code signing / installer | Deferred to Phase 10 |
 
 ## Change log
+
+- **2026-12-19** — Phase 2 **Sprint 2.1, task S2** complete: application lifecycle + single-instance handling for `--orb` (plan Revision 4 + 4 spike findings). Delivered `ui/single_instance.py` (probe-first election, protocol `{"v":1,"cmd":"show_orb"}` ≤4096 B allowlist, endpoint naming uid/SID + `PC_AGENT_ORB_SOCKET`, secondary ≤300 ms fast path), `ui/application.py` (primary lifecycle: lazy `QApplication`, signal-driven shutdown with heartbeat, idempotent own-instance teardown, `show_orb` dispatch → `orb_show_orb_received` + S4 hook, exit codes 0/1/2), `tests/integration/` G10 e2e. **Material deviation flagged for review:** Qt 6.12 on Linux `listen()` *unlinks any existing endpoint* (measured, inode-proven) so the plan's listen-first/`AddressInUse` flow is unimplementable — implemented probe-first election + post-app rebind + loser-safe `os._exit` + ownership tick (all plan safety rules preserved; ADR-006 documents the measurements, adaptations and Windows-pending list). Suite **85 passed** (53 existing untouched), `ruff` clean, `mypy src` clean. PR intentionally not opened — awaiting review.
 
 - **2026-12-19** — Phase 2 **Sprint 2.1, task S1** complete: `--orb` flag routes to `run_orb()` (contract-only entry point — no Qt lifecycle/window per approved scope), ADR-004 written, 7 focused tests (AC1 `--version` byte-identical, AC2 routing + exit-code propagation, shared config validation, unchanged default CLI). Suite **53 passed** (38 Phase 1 untouched), ruff/mypy green. PR intentionally not opened — awaiting review.
 - **2026-12-19** — Phase 2 **Sprint 2.1, task S0** complete: PySide6-Essentials 6.12.1 + pytest-qt 4.5.0 dependencies, Qt import smoke tests (8), offscreen test harness. Suite 46 passed (38 Phase 1 tests untouched), ruff/mypy green. Technical Plan Rev 2 approved with 4 open decisions.

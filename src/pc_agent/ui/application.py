@@ -1,0 +1,358 @@
+"""Orb application lifecycle (Phase 2, Sprint 2.1, task S2).
+
+Implements the S2 plan Revision 4 sequence:
+
+1. Role election happens before any Qt application instance exists.
+2. The primary process owns the ``QApplication`` (created only after a
+   successful listen) and runs the event loop.
+3. A secondary process only ever uses ``QCoreApplication`` — never GUI
+   initialization (enforced by tests).
+4. Production exit paths are OS signals only (no shutdown IPC command);
+   teardown removes only an endpoint this process created.
+
+The orb *window* is S4; ``_on_show_orb`` is deliberately a no-op hook
+until then. See ``docs/adr/ADR-006-single-instance-and-lifecycle.md``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import signal
+import sys
+import time
+from functools import partial
+from typing import Any
+
+import structlog
+from PySide6.QtCore import QCoreApplication, QTimer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+from pc_agent.ui import single_instance
+from pc_agent.ui.single_instance import CMD_SHOW_ORB, FrameError, Role, parse_frame
+
+logger = structlog.get_logger(__name__)
+
+__all__ = ["run_orb_application"]
+
+_MAX_BUFFER = single_instance.MAX_FRAME_BYTES
+
+
+def _on_show_orb() -> None:
+    """Handle a received ``show_orb`` request.
+
+    S2: log-only no-op. S4 wires the actual window display here
+    (``window.show(); window.raise_()``) — explicitly out of S2 scope.
+    """
+
+
+def _handle_frame(raw: bytes) -> None:
+    """Validate and dispatch one received frame (allowlist-only)."""
+    try:
+        frame = parse_frame(raw)
+    except FrameError as exc:
+        logger.warning("orb_message_invalid", reason=str(exc))
+        return
+    logger.info("orb_show_orb_received", cmd=frame.cmd)
+    if frame.cmd == CMD_SHOW_ORB:
+        _on_show_orb()
+
+
+class _ServerWiring:
+    """Bridges QLocalServer signals to frame handling for the primary."""
+
+    def __init__(self, server: QLocalServer) -> None:
+        self._server = server
+        self._buffers: dict[QLocalSocket, bytearray] = {}
+        self.accept_count = 0  # bumped per accepted connection (ownership checks)
+        # Note: PySide6 6.12 QLocalServer exposes no error signal; listen
+        # errors surface via serverError() in elect() (ADR-006).
+        server.newConnection.connect(self._on_new_connection)
+
+    def _on_new_connection(self) -> None:
+        while self._server.hasPendingConnections():
+            self.accept_count += 1
+            conn = self._server.nextPendingConnection()
+            self._buffers[conn] = bytearray()
+            conn.readyRead.connect(partial(self._on_ready_read, conn))
+            conn.disconnected.connect(partial(self._on_disconnected, conn))
+            if conn.bytesAvailable():
+                self._on_ready_read(conn)
+
+    def _on_ready_read(self, conn: QLocalSocket) -> None:
+        buffer = self._buffers.get(conn)
+        if buffer is None:
+            return
+        buffer.extend(conn.readAll().data())
+        if b"\n" not in buffer:
+            if len(buffer) > _MAX_BUFFER:
+                logger.warning("orb_message_invalid", reason="oversize")
+                self._drop(conn)
+            return
+        line, _, rest = bytes(buffer).partition(b"\n")
+        self._buffers[conn] = bytearray(rest)
+        if len(line) > _MAX_BUFFER:
+            logger.warning("orb_message_invalid", reason="oversize")
+            return
+        _handle_frame(line)
+
+    def _on_disconnected(self, conn: QLocalSocket) -> None:
+        self._buffers.pop(conn, None)
+        with contextlib.suppress(RuntimeError):
+            conn.deleteLater()
+
+    def _drop(self, conn: QLocalSocket) -> None:
+        self._buffers.pop(conn, None)
+        conn.disconnectFromServer()
+
+
+def _exec_event_loop(app: QCoreApplication) -> int:
+    """Run the Qt event loop. Test seam: unit tests stub this (conftest)."""
+    return app.exec()
+
+
+def _ownership_tick(
+    server: QLocalServer, name: str, state: dict[str, Any], app: QCoreApplication
+) -> None:
+    """Periodically verify this primary still owns the endpoint (ADR-006).
+
+    Qt 6.12 ``listen()`` unlinks existing paths, so a concurrent starter
+    could steal the endpoint later; this process must notice and quit so
+    exactly one instance survives. Also guarantees a Python callback runs
+    regularly, which is what makes pending OS signal handlers execute
+    during the Qt event loop (see heartbeat timer).
+    """
+    if state.get("done"):
+        return
+    wiring = state.get("wiring")
+    seq = wiring.accept_count if wiring is not None else 0
+    client = QLocalSocket()
+    client.connectToServer(name)
+    if not client.waitForConnected(150):
+        state["reason"] = "ownership_lost"
+        state["ownership_lost"] = True
+        logger.error(
+            "orb_ownership_lost", socket=name, reason=client.error().name
+        )
+        app.quit()
+        return
+    deadline = time.monotonic() + 0.15
+    while time.monotonic() < deadline:
+        if wiring is not None and wiring.accept_count > seq:
+            break
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+    owned = wiring is not None and wiring.accept_count > seq
+    with contextlib.suppress(Exception):
+        client.disconnectFromServer()
+    if not owned:
+        state["reason"] = "ownership_lost"
+        state["ownership_lost"] = True
+        logger.error("orb_ownership_lost", socket=name, reason="stolen")
+        app.quit()
+
+
+def _install_signal_handlers(
+    app: QCoreApplication, state: dict[str, Any]
+) -> dict[int, Any]:
+    """Map OS signals to a clean quit (production exit path; D2: no IPC)."""
+
+    def _quit(signum: int, _frame: object) -> None:
+        state["reason"] = f"signal:{signum}"
+        app.quit()
+
+    previous: dict[int, Any] = {}
+    candidates: list[int] = [signal.SIGINT, signal.SIGTERM]
+    sigbreak = getattr(signal, "SIGBREAK", None)  # Windows console
+    if sigbreak is not None:
+        candidates.append(sigbreak)
+    for sig in candidates:
+        try:
+            previous[sig] = signal.signal(sig, _quit)
+        except (ValueError, OSError, RuntimeError):
+            # Not the main thread (or unsupported) - skip; tests run in main.
+            continue
+    return previous
+
+
+def _restore_signal_handlers(previous: dict[int, Any]) -> None:
+    for sig, handler in previous.items():
+        with contextlib.suppress(ValueError, OSError, TypeError, RuntimeError):
+            signal.signal(sig, handler)
+
+
+def _teardown(
+    server: QLocalServer,
+    name: str,
+    previous_handlers: dict[int, Any],
+    state: dict[str, Any],
+) -> None:
+    """Idempotent cleanup: close and remove ONLY our own endpoint (rule 3)."""
+    if state.get("done"):
+        return
+    state["done"] = True
+    for key in ("heartbeat", "ownership_timer"):
+        timer = state.get(key)
+        if timer is not None:
+            timer.stop()
+    # Own-instance guard (rule 3): close/remove only while we still own
+    # the endpoint. Qt 6.12 close()/destructor blindly unlinks the path,
+    # so after a lost-ownership event we must NOT touch it (ADR-006).
+    if server.isListening() and not state.get("ownership_lost"):
+        server.close()
+        with contextlib.suppress(OSError):
+            QLocalServer.removeServer(name)
+    _restore_signal_handlers(previous_handlers)
+
+
+def _flush_and_exit(code: int) -> None:
+    """Flush logs and exit without running Qt/Python destructors.
+
+    Qt 6.12 POSIX ``close()`` and ``~QLocalServer`` blindly unlink the
+    endpoint path — after losing ownership that would delete the winner's
+    live endpoint. ``os._exit`` skips all destructors (ADR-006).
+    """
+    with contextlib.suppress(Exception):
+        logging.shutdown()
+    os._exit(code)
+
+
+def _yield_to_winner(
+    sock: QLocalSocket, name: str, start: float, reason: str
+) -> None:
+    """Lost the endpoint: signal the winner, then exit without destructors."""
+    result = single_instance._complete_secondary(sock, name, start)
+    code = 0 if result.signal_ok else 1
+    logger.info("orb_app_quit", reason=reason, exit_code=code)
+    _flush_and_exit(code)
+
+
+def _confirm_owned_signal(
+    server: QLocalServer, name: str, wiring: _ServerWiring
+) -> tuple[str, QLocalSocket | None]:
+    """Post-rebind ownership check via the (now live) newConnection signal."""
+    seq = wiring.accept_count
+    client = QLocalSocket()
+    client.connectToServer(name)
+    if not client.waitForConnected(150):
+        logger.warning("orb_ownership_unverifiable", socket=name, error=client.error().name)
+        return "anomaly", None
+    deadline = time.monotonic() + 0.15
+    while time.monotonic() < deadline and wiring.accept_count == seq:
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+    if wiring.accept_count > seq:
+        with contextlib.suppress(Exception):
+            client.disconnectFromServer()
+        return "owned", None
+    logger.warning("orb_ownership_lost_at_startup", socket=name)
+    return "lost", client
+
+
+def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
+    """Create the QApplication, bind/verify the endpoint, run, tear down.
+
+    Sequence (ADR-006): (a) Linux peercred ownership check before any
+    close(); (b) re-bind under the live event dispatcher — a pre-app
+    ``listen()`` leaves the accept notifier dead so ``newConnection``
+    never fires; (c) signal-based ownership confirm; then the loop with
+    heartbeat (signals) and periodic ownership tick.
+    """
+    from PySide6.QtWidgets import QApplication  # lazy: GUI only for the primary
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(["pc-agent"])
+    start = time.perf_counter()
+
+    # (a) Has anyone stolen the endpoint since elect()? Qt close() would
+    # blindly unlink their file, so check BEFORE touching the server.
+    if sys.platform == "linux":
+        check = QLocalSocket()
+        check.connectToServer(name)
+        if check.waitForConnected(150):
+            owner = single_instance.linux_peer_pid(check)
+            if owner is not None and owner != os.getpid():
+                _yield_to_winner(check, name, start, "ownership_lost_at_startup")
+                return 1  # unreachable; _yield_to_winner exits
+        with contextlib.suppress(Exception):
+            check.disconnectFromServer()
+
+    # (b) Re-bind so the accept notifier is created under a live dispatcher.
+    server.close()  # we own it (checked above) or the path is gone: safe
+    if not server.listen(name):
+        error = server.serverError()
+        outcome, sock, error_name = single_instance._probe(name)
+        if outcome is single_instance.ProbeOutcome.CONNECTED and sock is not None:
+            _yield_to_winner(sock, name, start, "rebind_lost")
+            return 1  # unreachable
+        logger.error(
+            "orb_single_instance_failed",
+            reason="rebind_listen_failed",
+            error=error.name,
+            probe=error_name,
+        )
+        return 1  # not listening -> dtor is harmless
+
+    wiring = _ServerWiring(server)
+
+    # (c) Confirm we own the fresh binding before running the loop.
+    status, thief = _confirm_owned_signal(server, name, wiring)
+    if status == "lost" and thief is not None:
+        _yield_to_winner(thief, name, start, "ownership_lost_at_startup")
+        return 1  # unreachable
+    if status == "anomaly":
+        server.close()  # our own binding (or gone): safe
+        return 1
+
+    state: dict[str, Any] = {"done": False, "reason": "event_loop_end"}
+    state["wiring"] = wiring
+    previous = _install_signal_handlers(app, state)
+
+    # Heartbeat: a regular Python callback is what lets pending OS signal
+    # handlers (SIGINT/SIGTERM/SIGBREAK) execute inside the Qt loop
+    # (PySide6 does not pump Python signals on its own) - ADR-006.
+    heartbeat = QTimer()
+    heartbeat.setInterval(200)
+    heartbeat.timeout.connect(lambda: None)
+    heartbeat.start()
+    state["heartbeat"] = heartbeat
+
+    # Periodic ownership verification (protects against endpoint stealing
+    # by a concurrent starter on Qt 6.12 POSIX semantics).
+    ownership = QTimer()
+    ownership.setInterval(2000)
+    ownership.timeout.connect(partial(_ownership_tick, server, name, state, app))
+    ownership.start()
+    state["ownership_timer"] = ownership
+
+    def _about_to_quit() -> None:
+        _teardown(server, name, previous, state)
+
+    app.aboutToQuit.connect(_about_to_quit)
+    logger.info("orb_app_started", pid=os.getpid(), socket=name, mode=mode)
+    rc = int(_exec_event_loop(app))
+    _teardown(server, name, previous, state)  # covers stubbed exec / exceptions
+    logger.info("orb_app_quit", reason=state["reason"], exit_code=rc)
+    if state.get("ownership_lost"):
+        # Endpoint belongs to someone else now: skip destructors that
+        # would blind-unlink their live file (ADR-006).
+        _flush_and_exit(rc)
+    return rc
+
+
+def run_orb_application() -> int:
+    """Run the orb application (S2 lifecycle) and return an exit code."""
+    name = single_instance.socket_name()
+    result = single_instance.elect(name)
+
+    if result.role is Role.FAILED:
+        # elect() already logged orb_single_instance_failed with a reason.
+        return 1
+    if result.role is Role.SECONDARY:
+        # Fast path done: signal delivered (or failed -> non-zero exit).
+        return 0 if result.signal_ok else 1
+
+    assert result.server is not None  # PRIMARY
+    return _run_primary(result.server, name, result.mode)
