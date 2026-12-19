@@ -1,1 +1,201 @@
-# skydive
+# PC Agent
+
+**A floating, autonomous AI computer operator for Windows.**
+
+> *"Talk to your computer naturally. Let AI operate it for you."*
+
+PC Agent is a lightweight, Python-first tool whose primary interface is a small,
+Siri-like **floating orb** that stays on top of the Windows desktop. The user gives
+natural-language instructions (English, Hindi, Hinglish — text or voice) and the AI
+engine controls the actual computer: mouse, keyboard, windows, browser, files.
+
+> **Repository:** `zxaman/skydive` · **Current stage:** Phase 1 — Core Foundation · **Methodology:** Agile
+
+---
+
+## Project status
+
+See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
+
+| | |
+|---|---|
+| **Phase** | 1 of 10 — Core Foundation (Sprint 1 complete) |
+| **Milestone** | 1 of 5 — Foundation |
+| **Next** | Phase 2 — Floating AI orb (requires approval) |
+
+**Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
+configuration management, structured logging, centralized error handling, testing
+infrastructure, documentation and architectural decision records.
+
+**Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
+automation, floating orb, voice.
+
+## Architecture (summary)
+
+Python-first, modular, single-process:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  pc_agent (Python 3.11+)                                │
+│                                                         │
+│  ui/ (Phase 2)      core/ (Phase 4)     providers/ (3)  │
+│  ├─ orb             ├─ planner          ├─ ollama       │
+│  ├─ tray            ├─ executor         └─ cloud        │
+│  └─ controls        └─ orchestrator                     │
+│                                                         │
+│  automation/ (5)     voice/ (8)         security/ (4/10)│
+│  verification/ (6/9) storage/ (9)      config/ logging/ │
+└─────────────────────────────────────────────────────────┘
+```
+
+- **No Electron, no Angular, no mandatory HTTP server.**
+- Phases in parentheses indicate when each package is implemented.
+- Detailed decisions: [docs/adr/](docs/adr/).
+
+## Requirements
+
+- Python **3.11+**
+- Windows 10/11 for the target product (development/tests also run on Linux/macOS
+  for non-automation modules)
+
+## Quick start
+
+### Windows — one-click setup
+
+Double-click **`setup.bat`** in the project folder (or run it from a terminal):
+
+```bat
+setup.bat          :: standard install: runtime dependencies from pyproject.toml
+setup.bat --dev    :: development install: + pytest, pytest-cov, ruff, mypy
+```
+
+What it does:
+
+1. Checks for **Python 3.11+** (clear instructions if missing — it never
+   installs Python itself)
+2. Creates `.venv` if needed, or **reuses** an existing one (safe to re-run)
+3. Activates the environment, upgrades pip
+4. Installs the project with `pip install -e .` — `pyproject.toml` is the
+   single source of truth for dependency versions, including dependencies
+   added by later phases (just re-run `setup.bat` after pulling)
+5. Verifies the install and keeps the window open so you can see the result
+
+No administrator privileges are required, and no user-specific paths are
+hardcoded. Then:
+
+```bat
+.venv\Scripts\pc-agent --version
+.venv\Scripts\pc-agent
+.venv\Scripts\pytest          :: available with --dev
+```
+
+### Linux / macOS — manual setup
+
+```bash
+git clone https://github.com/zxaman/skydive.git
+cd skydive
+
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+
+pip install -e ".[dev]"
+
+pc-agent --version                 # print version
+pc-agent                           # initialize config + logging, report readiness
+python -m pc_agent                 # equivalent module form
+```
+
+## Development commands
+
+| Command | Purpose |
+|---|---|
+| `ruff check .` | Lint |
+| `mypy src` | Type check |
+| `pytest` | Run unit tests |
+| `pytest --cov=pc_agent` | Tests with coverage |
+| `pc-agent` | Run the application entry point |
+
+## Configuration
+
+Precedence (highest first):
+
+1. Explicit code-level overrides
+2. **Environment variables** — prefix `PC_AGENT_`, nested with `__`
+   (e.g. `PC_AGENT_LOGGING__LEVEL=DEBUG`; see [.env.example](.env.example))
+3. **JSON config file** — `<config dir>/PCAgent/config.json`
+4. Built-in defaults
+
+Platform config directories:
+
+| OS | Path |
+|---|---|
+| Windows | `%APPDATA%\PCAgent\` |
+| Linux | `$XDG_CONFIG_HOME/PCAgent/` (default `~/.config/PCAgent/`) |
+| macOS | `~/Library/Application Support/PCAgent/` |
+
+Invalid values raise a readable `ConfigError` at startup; a corrupt file falls back
+to defaults with a warning. Saves are atomic (temp file + rename).
+
+Example `config.json`:
+
+```json
+{
+  "environment": "production",
+  "logging": {
+    "level": "INFO",
+    "console": false,
+    "json_format": true,
+    "max_bytes": 10485760,
+    "backup_count": 5
+  }
+}
+```
+
+## Logging
+
+- Structured **JSON-lines** via [structlog](https://structlog.readthedocs.io/) over
+  stdlib logging.
+- Rotating file: `<config dir>/PCAgent/logs/pc-agent.log`
+  (default 10 MB × 5 backups), optional console mirror.
+- Events carry machine-readable fields (`event`, `level`, `timestamp`, plus
+  context such as `task_id` once tasks exist).
+- Uncaught exceptions (main thread **and** worker threads) are captured by global
+  hooks — nothing dies silently.
+
+## Repository layout
+
+```
+skydive/
+├── src/pc_agent/          # Application package (src layout)
+│   ├── __main__.py        # Entry point: config + logging + error hooks
+│   ├── config/            # pydantic-settings configuration (Phase 1 ✅)
+│   ├── logging_setup.py   # structlog setup (Phase 1 ✅)
+│   ├── errors.py          # Error hierarchy + global excepthooks (Phase 1 ✅)
+│   ├── ui/                # Floating orb, tray (Phase 2)
+│   ├── providers/         # LLM adapters (Phase 3)
+│   ├── core/              # Planner, executor, orchestrator (Phase 4)
+│   ├── automation/        # Mouse/keyboard/UIA (Phase 5)
+│   ├── verification/      # Visual verification (Phase 6)
+│   ├── voice/             # STT/VAD/TTS (Phase 8)
+│   ├── security/          # Permissions, audit (Phase 4/10)
+│   └── storage/           # SQLite persistence (Phase 9)
+├── tests/unit/            # pytest suite (33 tests, Phase 1)
+├── docs/adr/              # Architecture decision records
+├── pyproject.toml         # Dependencies, tool config
+├── PROJECT_STATUS.md      # Phase/milestone tracker
+└── .env.example           # Environment variable documentation
+```
+
+## Roadmap (10 phases · 5 milestones)
+
+| Milestone | Phases | Outcome |
+|---|---|---|
+| 1 — Foundation | 1–2 | Runs as a lightweight floating desktop companion |
+| 2 — AI intelligence | 3–4 | Understands instructions, produces executable plans |
+| 3 — Actual computer control | 5–6 | Genuinely operates Windows applications |
+| 4 — Productivity & voice | 7–8 | Delegates practical tasks through natural conversation |
+| 5 — Autonomy & release | 9–10 | Distributable Windows AI operator |
+
+## License
+
+TBD by repository owner.
