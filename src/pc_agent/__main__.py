@@ -8,8 +8,10 @@ agent engine arrive in later phases.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import platform
 import sys
+from typing import TextIO
 
 import structlog
 
@@ -24,7 +26,7 @@ __all__ = ["main"]
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pc-agent",
-        description="PC Agent — floating autonomous AI computer operator for Windows",
+        description="PC Agent - floating autonomous AI computer operator for Windows",
     )
     parser.add_argument(
         "--version",
@@ -35,8 +37,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _harden_stream(stream: TextIO) -> None:
+    """Prevent UnicodeEncodeError on legacy Windows code pages.
+
+    When stdout/stderr is redirected, Python encodes with the locale code
+    page (cp437, cp852, ...). Unencodable characters - typically non-ASCII
+    characters inside file paths - would otherwise crash the CLI. With
+    ``errors="backslashreplace"`` they are rendered as escapes instead.
+    """
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is None:
+        return
+    with contextlib.suppress(ValueError, OSError):
+        reconfigure(errors="backslashreplace")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Application entry point. Returns a process exit code."""
+    _harden_stream(sys.stdout)
+    _harden_stream(sys.stderr)
     try:
         build_parser().parse_args(argv)
     except SystemExit as exc:  # --version / --help / argument errors
@@ -64,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         python=platform.python_version(),
         log_file=str(log_file),
     )
-    print(f"PC Agent {__version__} — Phase 1 foundation initialized. Logs: {log_file}")
+    print(f"PC Agent {__version__} - Phase 1 foundation initialized. Logs: {log_file}")
     return 0
 
 
