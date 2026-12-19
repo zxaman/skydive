@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import tomllib
 from pathlib import Path
 
 import pytest
 
 import pc_agent
-from pc_agent.config import AppConfig, config_file_path, default_log_dir
+from pc_agent.config import AppConfig, app_config_dir, config_file_path, default_log_dir
 from pc_agent.errors import ConfigError
 
 
@@ -105,6 +106,27 @@ def test_default_paths_use_config_dir() -> None:
     assert config_file_path().name == "config.json"
     assert config_file_path().parent.name == "PCAgent"
     assert default_log_dir() == config_file_path().parent / "logs"
+
+
+def test_win32_config_dir_uses_appdata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: on Windows the config root must come from %APPDATA%.
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    expected = tmp_path / "Roaming" / "PCAgent"
+    assert app_config_dir() == expected
+    assert config_file_path() == expected / "config.json"
+    assert default_log_dir() == expected / "logs"
+
+
+def test_win32_config_dir_falls_back_without_appdata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: if %APPDATA% is unset, fall back to the home directory.
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("APPDATA", raising=False)
+    assert app_config_dir() == Path.home() / "AppData" / "Roaming" / "PCAgent"
 
 
 def test_version_matches_pyproject() -> None:
