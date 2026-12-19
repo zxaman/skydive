@@ -1,12 +1,12 @@
 # PC Agent — Project Status
 
-**Updated:** 2026-12-19 · **Stage:** Phase 1 (Sprint 1 complete, awaiting approval for Phase 2)
+**Updated:** 2026-12-19 · **Stage:** Phase 1 — ✅ **COMPLETED** (Windows verification passed) · Phase 2 awaiting approval
 
 ## Milestones and phases
 
 | # | Milestone | Phase | Scope | Status |
 |---|---|---|---|---|
-| 1 | Foundation | **Phase 1 — Core foundation** | Python architecture, project structure, dependencies, configuration, logging, testing | ✅ **Complete (Sprint 1)** |
+| 1 | Foundation | **Phase 1 — Core foundation** | Python architecture, project structure, dependencies, configuration, logging, testing | ✅ **Completed — verified on Windows** |
 | 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | ⬜ Not started |
 | 2 | AI intelligence | Phase 3 — LLM integration | Ollama, Nemotron/cloud adapters, model selection, multilingual understanding, tool calling | ⬜ Not started |
 | 2 | AI intelligence | Phase 4 — Agent brain | Intent recognition, planning, tool registry, context, orchestration, hybrid autonomy | ⬜ Not started |
@@ -26,19 +26,34 @@
 | 3 | Configuration management (defaults < file < env, validation, atomic save) | ✅ |
 | 4 | Structured logging (JSON-lines, rotation, idempotent setup) | ✅ |
 | 5 | Centralized error handling (error hierarchy + main/thread excepthooks) | ✅ |
-| 6 | Testing infrastructure (pytest, 33 tests, all passing) | ✅ |
+| 6 | Testing infrastructure (pytest — 38 tests at Phase 1 close, all passing) | ✅ |
 | 7 | `.gitignore` appropriate for Python + tooling | ✅ |
 | 8 | `README.md` prepared (setup, config, logging, layout, roadmap) | ✅ |
 | 9 | `PROJECT_STATUS.md` created | ✅ |
 | 10 | Initial architectural decisions documented (ADR-001…003) | ✅ |
 | 11 | Quality gates green: `ruff`, `mypy`, `pytest` | ✅ |
 
-### Sprint 1 quality results
+### Quality results at Phase 1 close
 
 - `ruff check .` → all checks passed
 - `mypy src` → no issues (14 source files, `disallow_untyped_defs`)
-- `pytest` → **33 passed**
-- CLI smoke: `pc-agent --version`, `pc-agent` → exit 0
+- `pytest` → **38 passed** (33 Sprint 1 tests + 5 Windows-hardening regression tests), **95% coverage**
+- CLI smoke (Linux dev sandbox): `pc-agent --version`, `pc-agent`, `python -m pc_agent` → exit 0
+
+### Windows verification evidence (passed)
+
+Verified on the developer's Windows machine on 2026-12-19:
+
+| Check | Result |
+|---|---|
+| Python interpreter | **3.13.11** (requirement: 3.11+) |
+| `setup.bat` installation | Success — `.venv` created, runtime dependencies installed, `pc-agent 0.1.0 - import OK` |
+| `.venv\Scripts\pc-agent --version` | `pc-agent 0.1.0` — **exit code 0** |
+| `.venv\Scripts\pc-agent` (readiness) | Success — **exit code 0** |
+| `verify_windows.bat` | **VERIFICATION PASS — all checks succeeded** |
+
+This closes the last open Phase 1 acceptance item (literal Windows CLI
+execution). Phase 1 is therefore marked **completed**.
 
 ## Restrictions observed (Sprint 1)
 
@@ -52,12 +67,14 @@
 
 | Item | Notes |
 |---|---|
-| Phase 2 approval | Blocked on user approval (per agreement) |
+| Phase 2 approval | Blocked on user approval (per agreement) — Phase 1 has no remaining blockers |
 | CI pipeline (GitHub Actions) | Not in Phase 1 scope list; recommended for Phase 2 start |
-| Windows-native verification | Dev sandbox is Linux; tray/hotkey/DPI items need a Windows machine in Phase 2 |
+| Windows-native items for Phase 2 | Tray, global hotkeys and DPI behaviour still need verification on Windows during Phase 2 |
 | Code signing / installer | Deferred to Phase 10 |
-| Branch naming | Work delivered on session branch `arena/3f59dfc2-skydive` (Arena pins sessions to one branch); merge to `main` via PR |
 
 ## Change log
 
+- **2026-12-19** — Phase 1 **completed**: Windows verification passed (Python 3.13.11; `pc-agent --version` → `pc-agent 0.1.0`, exit 0; readiness run exit 0; `verify_windows.bat` → VERIFICATION PASS). Status documentation update only, on branch `arena/9a6a692f-skydive`.
+- **2026-12-19** — Windows hardening + `verify_windows.bat` merged to `main` via PR #2 (`ea31245`).
+- **2026-12-19** — Phase 1 foundation merged to `main` via PR #1 (`98b6fc1`).
 - **2026-12-19** — Phase 1 Sprint 1 implemented: foundation complete.
