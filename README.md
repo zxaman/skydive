@@ -60,6 +60,37 @@ Python-first, modular, single-process:
 
 ## Quick start
 
+### Windows — one-click setup
+
+Double-click **`setup.bat`** in the project folder (or run it from a terminal):
+
+```bat
+setup.bat          :: standard install: runtime dependencies from pyproject.toml
+setup.bat --dev    :: development install: + pytest, pytest-cov, ruff, mypy
+```
+
+What it does:
+
+1. Checks for **Python 3.11+** (clear instructions if missing — it never
+   installs Python itself)
+2. Creates `.venv` if needed, or **reuses** an existing one (safe to re-run)
+3. Activates the environment, upgrades pip
+4. Installs the project with `pip install -e .` — `pyproject.toml` is the
+   single source of truth for dependency versions, including dependencies
+   added by later phases (just re-run `setup.bat` after pulling)
+5. Verifies the install and keeps the window open so you can see the result
+
+No administrator privileges are required, and no user-specific paths are
+hardcoded. Then:
+
+```bat
+.venv\Scripts\pc-agent --version
+.venv\Scripts\pc-agent
+.venv\Scripts\pytest          :: available with --dev
+```
+
+### Linux / macOS — manual setup
+
 ```bash
 git clone https://github.com/zxaman/skydive.git
 cd skydive
