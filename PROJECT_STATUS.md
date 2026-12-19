@@ -1,13 +1,13 @@
 # PC Agent — Project Status
 
-**Updated:** 2026-12-19 · **Stage:** Phase 2 — 🚧 **in progress** (approved; Sprint 2.1 task **S0 complete**, awaiting review) · Phase 1 ✅ completed (Windows verified)
+**Updated:** 2026-12-19 · **Stage:** Phase 2 — 🚧 **in progress** (Sprint 2.1 tasks **S0 ✅ merged, S1 complete — awaiting review**) · Phase 1 ✅ completed (Windows verified)
 
 ## Milestones and phases
 
 | # | Milestone | Phase | Scope | Status |
 |---|---|---|---|---|
 | 1 | Foundation | **Phase 1 — Core foundation** | Python architecture, project structure, dependencies, configuration, logging, testing | ✅ **Completed — verified on Windows** |
-| 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | 🟡 **In progress — Sprint 2.1 (S0 done)** |
+| 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | 🟡 **In progress — Sprint 2.1 (S0 + S1 done)** |
 | 2 | AI intelligence | Phase 3 — LLM integration | Ollama, Nemotron/cloud adapters, model selection, multilingual understanding, tool calling | ⬜ Not started |
 | 2 | AI intelligence | Phase 4 — Agent brain | Intent recognition, planning, tool registry, context, orchestration, hybrid autonomy | ⬜ Not started |
 | 3 | Computer control | Phase 5 — Mouse & keyboard engine | Input control, natural speed, window management, Windows UIA | ⬜ Not started |
@@ -74,6 +74,7 @@ execution). Phase 1 is therefore marked **completed**.
 
 ## Change log
 
+- **2026-12-19** — Phase 2 **Sprint 2.1, task S1** complete: `--orb` flag routes to `run_orb()` (contract-only entry point — no Qt lifecycle/window per approved scope), ADR-004 written, 7 focused tests (AC1 `--version` byte-identical, AC2 routing + exit-code propagation, shared config validation, unchanged default CLI). Suite **53 passed** (38 Phase 1 untouched), ruff/mypy green. PR intentionally not opened — awaiting review.
 - **2026-12-19** — Phase 2 **Sprint 2.1, task S0** complete: PySide6-Essentials 6.12.1 + pytest-qt 4.5.0 dependencies, Qt import smoke tests (8), offscreen test harness. Suite 46 passed (38 Phase 1 tests untouched), ruff/mypy green. Technical Plan Rev 2 approved with 4 open decisions.
 - **2026-12-19** — Phase 1 **completed**: Windows verification passed (Python 3.13.11; `pc-agent --version` → `pc-agent 0.1.0`, exit 0; readiness run exit 0; `verify_windows.bat` → VERIFICATION PASS). Status documentation update only, on branch `arena/9a6a692f-skydive`.
 - **2026-12-19** — Windows hardening + `verify_windows.bat` merged to `main` via PR #2 (`ea31245`).

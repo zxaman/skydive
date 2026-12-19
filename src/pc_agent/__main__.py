@@ -1,8 +1,12 @@
 """PC Agent entry point.
 
 Phase 1 (core foundation): initializes configuration, structured logging and
-centralized error handling, then reports readiness. The floating orb and the
-agent engine arrive in later phases.
+centralized error handling, then reports readiness.
+
+Phase 2, Sprint 2.1 (task S1): ``--orb`` routes to :func:`run_orb` — the
+contract-only entry point for the floating orb. The application lifecycle
+(S2) and the orb window (S4) are implemented behind this entry point in
+their own tasks; see ``docs/adr/ADR-004-entry-point.md``.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from pc_agent.config import AppConfig, ConfigError
 from pc_agent.errors import install_error_handlers
 from pc_agent.logging_setup import setup_logging
 
-__all__ = ["main"]
+__all__ = ["main", "run_orb"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +37,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"pc-agent {__version__}",
         help="print the version and exit",
+    )
+    parser.add_argument(
+        "--orb",
+        action="store_true",
+        help="launch the floating orb interface (Phase 2)",
     )
     return parser
 
@@ -52,12 +61,25 @@ def _harden_stream(stream: TextIO) -> None:
         reconfigure(errors="backslashreplace")
 
 
+def run_orb() -> int:
+    """Floating-orb entry point (Phase 2, Sprint 2.1, task S1).
+
+    S1 establishes the routing contract only: ``pc-agent --orb`` reaches
+    this callable, which reports the event and returns an exit code. The
+    application lifecycle and single-instance handling (S2) and the orb
+    window itself (S4) are deliberately absent here and plug in behind
+    this entry point in their own tasks (ADR-004).
+    """
+    structlog.get_logger("pc_agent.orb").info("orb_entry_reached")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Application entry point. Returns a process exit code."""
     _harden_stream(sys.stdout)
     _harden_stream(sys.stderr)
     try:
-        build_parser().parse_args(argv)
+        args = build_parser().parse_args(argv)
     except SystemExit as exc:  # --version / --help / argument errors
         return int(exc.code or 0)
 
@@ -83,6 +105,10 @@ def main(argv: list[str] | None = None) -> int:
         python=platform.python_version(),
         log_file=str(log_file),
     )
+    if args.orb:
+        # Orb path (S1): routing contract only — no readiness print (that
+        # line belongs to the Phase 1 CLI path; ADR-004).
+        return run_orb()
     print(f"PC Agent {__version__} - Phase 1 foundation initialized. Logs: {log_file}")
     return 0
 
