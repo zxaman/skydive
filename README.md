@@ -19,16 +19,19 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 1 of 10 — Core Foundation (Sprint 1 complete) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 done) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Phase 2 — Floating AI orb (requires approval) |
+| **Next** | Sprint 2.1 S2 — application lifecycle + single-instance (pending S1 review) |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
 infrastructure, documentation and architectural decision records.
 
+**Phase 2 (Sprint 2.1) delivered so far:** PySide6-Essentials dependency with Qt
+import smoke tests (S0), `pc-agent --orb` entry-point routing (S1, ADR-004).
+
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
-automation, floating orb, voice.
+automation, floating orb window (S4), voice.
 
 ## Architecture (summary)
 
@@ -89,6 +92,7 @@ hardcoded. Then:
 ```bat
 .venv\Scripts\pc-agent --version
 .venv\Scripts\pc-agent
+.venv\Scripts\pc-agent --orb     :: Phase 2 S1: orb entry point (window arrives in S4)
 .venv\Scripts\pytest          :: available with --dev
 ```
 
@@ -119,6 +123,7 @@ pip install -e ".[dev]"
 
 pc-agent --version                 # print version
 pc-agent                           # initialize config + logging, report readiness
+pc-agent --orb                     # Phase 2 S1: orb entry point (routing only)
 python -m pc_agent                 # equivalent module form
 ```
 
@@ -131,6 +136,7 @@ python -m pc_agent                 # equivalent module form
 | `pytest` | Run unit tests (Qt tests run headless via `QT_QPA_PLATFORM=offscreen`, set in `tests/conftest.py`) |
 | `pytest --cov=pc_agent` | Tests with coverage |
 | `pc-agent` | Run the application entry point |
+| `pc-agent --orb` | Orb entry point (Phase 2 S1 — routing contract only; window in S4) |
 
 ## Configuration
 
