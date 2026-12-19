@@ -89,6 +89,20 @@ hardcoded. Then:
 .venv\Scripts\pytest          :: available with --dev
 ```
 
+#### Verify the installation (Phase 1 check)
+
+After setup completes, run the verification script:
+
+```bat
+verify_windows.bat
+```
+
+It performs four checks — `.venv` exists, `.venv\Scripts\pc-agent.exe`
+exists, `pc-agent --version`, and the normal readiness run — displays the
+**exit code of both commands**, and prints a final **VERIFICATION PASS**
+or **VERIFICATION FAIL** summary. It never modifies application files and
+is safe to re-run. Exit code: `0` = all checks passed, `1` = failure.
+
 ### Linux / macOS — manual setup
 
 ```bash
