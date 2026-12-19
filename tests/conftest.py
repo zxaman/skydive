@@ -8,6 +8,10 @@ from pathlib import Path
 
 import pytest
 
+# Phase 2 (S0): Qt tests must run without a display server (CI/headless
+# Linux). setdefault keeps an explicit user/CI override working.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 
 @pytest.fixture(autouse=True)
 def isolated_config_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:

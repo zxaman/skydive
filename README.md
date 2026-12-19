@@ -57,6 +57,9 @@ Python-first, modular, single-process:
 - Python **3.11+**
 - Windows 10/11 for the target product (development/tests also run on Linux/macOS
   for non-automation modules)
+- **Phase 2 UI (Sprint 2.1):** [PySide6-Essentials](https://pypi.org/project/PySide6-Essentials/)
+  6.x — provides Qt Core/Gui/Widgets/Network for the floating orb, system tray and
+  single-instance IPC. Full `PySide6` is deliberately not used (see ADR-003 addendum).
 
 ## Quick start
 
@@ -125,7 +128,7 @@ python -m pc_agent                 # equivalent module form
 |---|---|
 | `ruff check .` | Lint |
 | `mypy src` | Type check |
-| `pytest` | Run unit tests |
+| `pytest` | Run unit tests (Qt tests run headless via `QT_QPA_PLATFORM=offscreen`, set in `tests/conftest.py`) |
 | `pytest --cov=pc_agent` | Tests with coverage |
 | `pc-agent` | Run the application entry point |
 
