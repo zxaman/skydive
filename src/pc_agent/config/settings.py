@@ -1,0 +1,204 @@
+"""Configuration management for PC Agent.
+
+Precedence (highest first):
+
+1. Explicit keyword arguments to ``AppConfig(...)``
+2. ``PC_AGENT_*`` environment variables (nested via ``__``, e.g.
+   ``PC_AGENT_LOGGING__LEVEL=DEBUG``)
+3. JSON configuration file (default: ``<platform config dir>/PCAgent/config.json``)
+4. Built-in defaults
+
+The JSON file is read through a custom pydantic-settings source so that the
+precedence above is enforced by the settings framework itself.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, ClassVar, Literal
+
+import structlog
+from pydantic import BaseModel, Field, ValidationError
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+from pc_agent.errors import ConfigError
+
+logger = structlog.get_logger(__name__)
+
+__all__ = [
+    "AppConfig",
+    "LoggingConfig",
+    "app_config_dir",
+    "config_file_path",
+    "default_log_dir",
+]
+
+CONFIG_ENV_PREFIX = "PC_AGENT_"
+CONFIG_FILE_NAME = "config.json"
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+Environment = Literal["development", "production"]
+
+
+def app_config_dir() -> Path:
+    """Return the platform-specific directory for PC Agent user data."""
+    if sys.platform == "win32":
+        root = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return root / "PCAgent"
+
+
+def config_file_path() -> Path:
+    """Return the default path of the user configuration file."""
+    return app_config_dir() / CONFIG_FILE_NAME
+
+
+def default_log_dir() -> Path:
+    """Return the default directory for log files."""
+    return app_config_dir() / "logs"
+
+
+class LoggingConfig(BaseModel):
+    """Structured logging settings."""
+
+    level: LogLevel = "INFO"
+    directory: Path | None = None  # None -> <config dir>/logs
+    console: bool = True
+    json_format: bool = True
+    max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    backup_count: int = Field(default=5, ge=0)
+
+
+class JsonConfigFileSource(PydanticBaseSettingsSource):
+    """Reads the user JSON config file; corrupt/unreadable files fall back to defaults."""
+
+    def __init__(self, settings_cls: type[BaseSettings], path: Path) -> None:
+        super().__init__(settings_cls)
+        self._path = path
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        # Per-field lookup is not supported by this source; the whole file is
+        # returned at once from __call__.
+        return None, "", False
+
+    def __call__(self) -> dict[str, Any]:
+        if not self._path.exists():
+            return {}
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            logger.warning(
+                "config_file_corrupt",
+                path=str(self._path),
+                detail="invalid JSON — using built-in defaults",
+            )
+            return {}
+        except OSError as exc:
+            logger.warning(
+                "config_file_unreadable",
+                path=str(self._path),
+                error=str(exc),
+                detail="using built-in defaults",
+            )
+            return {}
+        if not isinstance(data, dict):
+            logger.warning(
+                "config_file_invalid_type",
+                path=str(self._path),
+                detail="top-level value must be a JSON object — using built-in defaults",
+            )
+            return {}
+        return data
+
+
+def _format_validation_errors(exc: ValidationError) -> str:
+    details: list[str] = []
+    for err in exc.errors():
+        location = ".".join(str(part) for part in err["loc"]) or "<root>"
+        details.append(f"{location}: {err['msg']}")
+    return "; ".join(details)
+
+
+class AppConfig(BaseSettings):
+    """Root application configuration."""
+
+    app_name: str = "PC Agent"
+    environment: Environment = "development"
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+    # Path consulted by the custom JSON source during instantiation. Set only
+    # inside load(); single-threaded at startup by design.
+    _active_file_path: ClassVar[Path | None] = None
+
+    model_config = SettingsConfigDict(
+        env_prefix=CONFIG_ENV_PREFIX,
+        env_nested_delimiter="__",
+        extra="forbid",
+    )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # dotenv and secrets-dir sources are intentionally omitted: Phase 1
+        # uses a single JSON file plus environment variables.
+        path = cls._active_file_path if cls._active_file_path is not None else config_file_path()
+        return (init_settings, env_settings, JsonConfigFileSource(settings_cls, path))
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> AppConfig:
+        """Load configuration from *path* (or the default location).
+
+        Raises:
+            ConfigError: if the configuration contains invalid values.
+        """
+        target = path if path is not None else config_file_path()
+        previous = cls._active_file_path
+        cls._active_file_path = target
+        try:
+            return cls()
+        except ValidationError as exc:
+            raise ConfigError(f"invalid configuration: {_format_validation_errors(exc)}") from exc
+        finally:
+            cls._active_file_path = previous
+
+    def save(self, path: Path | None = None) -> Path:
+        """Persist the configuration atomically (temp file + rename).
+
+        Returns:
+            The path written to.
+        """
+        target = path if path is not None else config_file_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.model_dump(mode="json")
+        fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, ensure_ascii=False, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+        return target
