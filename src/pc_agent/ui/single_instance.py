@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -199,6 +200,99 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
+def _lock_file_path(name: str) -> str:
+    """Deterministic lock-file path for endpoint *name* (review round 4).
+
+    ``<passwd-home>/.cache/pc-agent/pc-agent-orb-lock-<sha256(name)[:16]>``
+
+    - The directory comes from the passwd database (``pwd.getpwuid``),
+      never from ``$HOME``/``$TMPDIR``/``$TEMP``/``$TMP``/``$XDG_*``, so
+      every process resolves the same endpoint name to the same lock
+      file regardless of per-process temporary-directory environment
+      differences (``tempfile.gettempdir()``/Qt's ``QDir::tempPath``
+      both follow ``TMPDIR`` — the endpoint's *location* is Qt's
+      business and stays untouched).
+    - The digest keys on the endpoint name string exactly as passed, so
+      the lock identity is environment-independent for both relative
+      and absolute endpoint names.
+    """
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    return os.path.join(_lock_directory(), f"pc-agent-orb-lock-{digest}")
+
+
+def _lock_directory() -> str:
+    """Create/validate the private per-user lock directory (fail closed).
+
+    The parent (``<home>/.cache``) is not world-writable, so another
+    user cannot pre-create, replace or symlink lock files into our
+    domain — cross-user denial-of-service and symlink attacks on the
+    lock path are structurally excluded (ADR-006).
+    """
+    import pwd
+
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError as exc:  # no passwd entry -> cannot establish domain
+        raise RuntimeError("endpoint_lock_unavailable:no_passwd_entry") from exc
+    directory = os.path.join(home, ".cache", "pc-agent")
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"endpoint_lock_unavailable:mkdir:{exc.errno}"
+        ) from exc
+    try:
+        info = os.stat(directory)
+    except OSError as exc:
+        raise RuntimeError(
+            f"endpoint_lock_unavailable:stat:{exc.errno}"
+        ) from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError("endpoint_lock_unavailable:not_a_directory")
+    if info.st_uid != os.getuid():
+        raise RuntimeError("endpoint_lock_unavailable:foreign_directory_owner")
+    if info.st_mode & 0o022:
+        # Group/other-writable: we own it, so tighten to 0700.
+        os.chmod(directory, 0o700)
+    return directory
+
+
+def _open_lock_file(path: str) -> int:
+    """Open the lock file without following symlinks; fail closed.
+
+    - First use: atomic ``O_CREAT|O_EXCL`` (POSIX: refuses an existing
+      symlink) with mode ``0600`` (restrictive; umask can only narrow).
+    - Otherwise: ``O_NOFOLLOW`` reopen, then validate the fd via
+      ``fstat`` — must be a regular file, owned by us, and not
+      group/other-writable. Any violation (or open failure such as
+      ``ELOOP`` on a symlink) raises -> the caller never binds without
+      mutual exclusion (fail closed). The file is never unlinked here.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(path, os.O_RDWR | nofollow)
+    except OSError as exc:
+        raise RuntimeError(
+            f"endpoint_lock_unavailable:open:{exc.errno}"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("endpoint_lock_unavailable:not_regular_file")
+        if info.st_uid != os.getuid():
+            raise RuntimeError("endpoint_lock_unavailable:foreign_owner")
+        if info.st_mode & 0o022:
+            raise RuntimeError("endpoint_lock_unavailable:insecure_permissions")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def endpoint_lock(name: str) -> Iterator[None]:
     """Cross-process mutex serializing endpoint bind/unbind (ADR-006).
@@ -210,10 +304,14 @@ def endpoint_lock(name: str) -> Iterator[None]:
     a competitor cannot bind inside another process's critical section,
     so ``close()`` can only ever unlink our own binding.
 
-    POSIX: exclusive ``flock`` on ``<endpoint>.lock`` — kernel-atomic
-    acquisition, released automatically when the process exits or the
-    fd closes (crash-safe; no stale locks). The lock file is **never**
-    unlinked (unlinking would split the lock domain across inodes).
+    POSIX: exclusive ``flock`` on the file resolved by
+    :func:`_lock_file_path` — kernel-atomic acquisition, released
+    automatically when the process exits or the fd closes (crash-safe;
+    no stale locks). The lock file is **never** unlinked while any
+    process could hold or acquire it (unlinking would split the lock
+    domain across inodes); creation/open is hardened per
+    :func:`_open_lock_file` (no symlink following, 0600, regular-file +
+    ownership validation, fail closed).
 
     Windows: no-op — named-pipe handles have no path-unlink semantics
     and bind is exclusive; the existing listen-failure branches already
@@ -227,12 +325,8 @@ def endpoint_lock(name: str) -> Iterator[None]:
     if _is_windows():
         yield
         return
-    # Hash-derived path in tempdir: always writable (even when the
-    # socket's own directory is not), unique per endpoint name, and
-    # identical across processes. Never unlinked (see docstring).
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
-    lock_path = os.path.join(tempfile.gettempdir(), f"pc-agent-orb-lock-{digest}")
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    lock_path = _lock_file_path(name)
+    fd = _open_lock_file(lock_path)
     try:
         import fcntl
 

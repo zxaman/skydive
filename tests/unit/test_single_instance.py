@@ -466,3 +466,69 @@ def test_secondary_signals_live_primary_and_never_creates_qapplication() -> None
     finally:
         server.close()
         QLocalServer.removeServer(name)
+
+
+# ---------------------------------------------------------------------------
+# Endpoint lock hardening (review round 4)
+# ---------------------------------------------------------------------------
+
+
+def test_lock_path_is_independent_of_temp_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same endpoint name -> same lock file whatever TMPDIR/TEMP/TMP say.
+
+    The lock must not consult temporary-directory environment (or
+    tempfile's cache) at all: its directory comes from the passwd DB.
+    """
+    import pwd
+
+    name = "pc-agent-orb-uid-envtest"
+    base = single_instance._lock_file_path(name)
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, f"/tmp/evil-{var}")
+    # Poison the cache too: an implementation calling gettempdir() would
+    # change the path and fail this test.
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: "/tmp/evil-cached")
+    assert single_instance._lock_file_path(name) == base
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    assert base.startswith(os.path.join(home, ".cache", "pc-agent") + os.sep)
+    assert "/tmp/evil" not in base
+    # Distinct endpoint names resolve to distinct lock files.
+    assert single_instance._lock_file_path(name + "-other") != base
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX lock semantics")
+def test_endpoint_lock_refuses_symlink(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A symlink at the lock path must never be followed (fail closed)."""
+    name = f"pc-agent-orb-t-symlink-{os.getpid()}"
+    path = Path(single_instance._lock_file_path(name))
+    victim = Path(tempfile.gettempdir()) / f"pc-agent-victim-{os.getpid()}"
+    victim.write_text("precious", encoding="utf-8")
+    path.unlink(missing_ok=True)
+    path.symlink_to(victim)
+    try:
+        with (
+            pytest.raises(RuntimeError, match="endpoint_lock_unavailable"),
+            single_instance.endpoint_lock(name),
+        ):
+            pass  # unreachable: open must fail closed
+        assert victim.read_text(encoding="utf-8") == "precious"
+    finally:
+        path.unlink(missing_ok=True)
+        victim.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX lock semantics")
+def test_endpoint_lock_refuses_non_regular_file() -> None:
+    """A FIFO (or any non-regular object) at the lock path fails closed."""
+    name = f"pc-agent-orb-t-fifo-{os.getpid()}"
+    path = Path(single_instance._lock_file_path(name))
+    path.unlink(missing_ok=True)
+    os.mkfifo(path)
+    try:
+        with (
+            pytest.raises(RuntimeError, match="not_regular_file"),
+            single_instance.endpoint_lock(name),
+        ):
+            pass  # unreachable: validation must fail closed
+    finally:
+        path.unlink(missing_ok=True)

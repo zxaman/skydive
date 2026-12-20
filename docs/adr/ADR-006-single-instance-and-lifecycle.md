@@ -155,7 +155,7 @@ reproducers, not documentation claims).
   SIGBREAK handlers execute at that eval-loop iteration. Verified: a
   running primary exits `rc=0` with `orb_app_quit reason=signal:15`
   within ~200 ms of SIGTERM.
-- **E — endpoint lock: atomic verify→close→re-listen (review round 3).**
+- **E — endpoint lock: atomic verify→close→re-listen (review rounds 3–4).**
   Verification and `close()` were separate steps — a check-then-act
   TOCTOU: a competitor holding stale probe evidence could `listen()`
   (unlinking our endpoint) between our `SO_PEERCRED` check and our
@@ -164,9 +164,37 @@ reproducers, not documentation claims).
   endpoint file deleted while the claimant was still running).
 
   **Mechanism:** one cross-process exclusive lock per endpoint —
-  `flock(LOCK_EX)` on a hash-derived companion file
-  `<tmpdir>/pc-agent-orb-lock-<sha256(name)[:16]>` — held across each
-  entire bind/unbind critical section:
+  `flock(LOCK_EX)` on a hash-derived file held across each entire
+  bind/unbind critical section:
+
+  **Lock location (review round 4):**
+  `<passwd-home>/.cache/pc-agent/pc-agent-orb-lock-<sha256(name)[:16]>`.
+  The directory is resolved from the passwd DB (`pwd.getpwuid`), never
+  from `$HOME`/`$TMPDIR`/`$TEMP`/`$TMP`/`$XDG_*`, and the digest keys
+  on the endpoint name string exactly as passed — so every process
+  using the same endpoint name resolves to exactly one lock file,
+  independent of per-process temporary-directory environment
+  differences. This matters because both `tempfile.gettempdir()` and
+  Qt's `QDir::tempPath()` (the endpoint's own location) follow
+  `TMPDIR`: a tempdir-based lock would silently split into per-env
+  lock domains (two processes with different `TMPDIR` never contend).
+  Qt's endpoint location and `socket_name()` naming are unchanged —
+  the lock identity is the digest, so it need not sit beside the
+  endpoint.
+
+  **Lock-file security (review round 4):**
+  - The parent (`<home>/.cache`) is not world-writable, so another
+    user cannot pre-create, replace, or symlink lock files into our
+    domain — cross-user pre-creation/DoS in shared temp dirs is
+    structurally excluded.
+  - Creation: atomic `O_CREAT|O_EXCL` (POSIX refuses an existing
+    symlink) with mode `0600` (restrictive; umask only narrows).
+  - Reopen: `O_NOFOLLOW`, then `fstat` validation of the fd — must be
+    a regular file, owned by our uid, and not group/other-writable.
+    Any violation (or `ELOOP` on a symlink) raises → **fail closed**:
+    the process never binds without mutual exclusion.
+  - The lock file is **never unlinked** while any process could hold
+    or acquire it (see limitations).
 
   1. `_run_primary`: lock held across (a) verify → (b) `close()` +
      re-`listen()` → (c) confirm. `flush_and_exit` paths release the
@@ -204,18 +232,29 @@ reproducers, not documentation claims).
   before); the lock blocks without a timeout by design (holders are
   bounded to milliseconds in production; a crash releases the lock);
   the lock file is **never** unlinked (unlinking would split the lock
-  domain across inodes — stale empty `.lock` files persist in `<tmp>`
-  until reboot, harmlessly); same-process re-acquisition would
+  domain across inodes — stale lock files persist harmlessly in the
+  private per-user directory); the lock location assumes a local
+  passwd DB and local filesystem (network homes/NFS would weaken
+  `flock` — out of scope for this desktop app); same-process
+  re-acquisition would
   self-deadlock (flock is per open-file-description), so each code
   path acquires at most once and never nests (elect → `_bind_and_claim`
   **or** `_run_primary` **or** teardown, sequential).
 
-  Regression test: `test_endpoint_lock_serializes_verify_close_window`
-  — a real primary is paused after verification while holding the
-  lock, a competitor with genuine stale evidence attempts the real
-  `_bind_and_claim` and must block on the flock (mutation-verified:
-  fails when the lock is neutralized), then resolves to a safe
-  secondary exit with exactly one surviving primary.
+  Regression tests:
+  - `test_endpoint_lock_serializes_verify_close_window` — a real
+    primary is paused after verification while holding the lock, a
+    competitor with genuine stale evidence attempts the real
+    `_bind_and_claim` and must block on the flock (mutation-verified:
+    fails when the lock is neutralized), then resolves to a safe
+    secondary exit with exactly one surviving primary.
+  - `test_lock_path_is_independent_of_temp_env` — same endpoint name →
+    same lock file under poisoned `TMPDIR`/`TEMP`/`TMP` and a poisoned
+    `tempfile.gettempdir` cache; path lives in the passwd home.
+  - `test_endpoint_lock_refuses_symlink` — a symlink at the lock path
+    fails closed and the target is never touched.
+  - `test_endpoint_lock_refuses_non_regular_file` — a FIFO at the lock
+    path fails closed.
 
 ## Consequences
 
