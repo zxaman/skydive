@@ -36,6 +36,8 @@ import socket
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import NoReturn
@@ -64,6 +66,7 @@ __all__ = [
     "SocketError",
     "elect",
     "encode_frame",
+    "endpoint_lock",
     "flush_and_exit",
     "linux_peer_pid",
     "parse_frame",
@@ -194,6 +197,52 @@ def socket_name() -> str:
 def _is_windows() -> bool:
     """Platform seam (monkeypatchable in tests)."""
     return sys.platform == "win32"
+
+
+@contextmanager
+def endpoint_lock(name: str) -> Iterator[None]:
+    """Cross-process mutex serializing endpoint bind/unbind (ADR-006).
+
+    Every operation that *creates or destroys* the endpoint binding
+    (``listen()``/``close()``/``removeServer()``) must hold this lock,
+    and every bind must re-probe while holding it. That makes the
+    verify -> close -> re-listen sequence atomic across processes:
+    a competitor cannot bind inside another process's critical section,
+    so ``close()`` can only ever unlink our own binding.
+
+    POSIX: exclusive ``flock`` on ``<endpoint>.lock`` — kernel-atomic
+    acquisition, released automatically when the process exits or the
+    fd closes (crash-safe; no stale locks). The lock file is **never**
+    unlinked (unlinking would split the lock domain across inodes).
+
+    Windows: no-op — named-pipe handles have no path-unlink semantics
+    and bind is exclusive; the existing listen-failure branches already
+    resolve races (ADR-006).
+
+    Reentrancy: acquiring twice in the same process self-deadlocks
+    (flock is per open-file-description) — each code path acquires at
+    most once and never nests (elect -> ``_bind_and_claim`` OR
+    ``_run_primary`` OR teardown).
+    """
+    if _is_windows():
+        yield
+        return
+    # Hash-derived path in tempdir: always writable (even when the
+    # socket's own directory is not), unique per endpoint name, and
+    # identical across processes. Never unlinked (see docstring).
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    lock_path = os.path.join(tempfile.gettempdir(), f"pc-agent-orb-lock-{digest}")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def linux_peer_pid(sock: QLocalSocket) -> int | None:
@@ -478,7 +527,11 @@ def elect(name: str) -> ElectionResult:
     Probe-first sequence (ADR-006): Qt 6.12 ``listen()`` silently unlinks
     any existing path (including a live endpoint), so the only way to
     honor "never disturb a live primary" is to probe before listening.
-    The AddressInUseGuard-R and Windows fail-closed rules are unchanged.
+    The unlocked probe is only a fast path (secondary <=300 ms, no lock
+    contention); the bind itself always runs through
+    :func:`_bind_and_claim`, which serializes re-probe -> ``listen`` ->
+    claim under :func:`endpoint_lock`. The AddressInUseGuard-R and
+    Windows fail-closed rules are unchanged.
     """
     start = time.perf_counter()
 
@@ -491,21 +544,42 @@ def elect(name: str) -> ElectionResult:
         # unreachable-but-live endpoint.
         return _fail(f"probe_inconclusive:{error_name}", error_name)
 
-    # Stale evidence (Refused / NotFound) -> endpoint is absent or dead.
-    server = _make_server()
-    if server.listen(name):
-        return _claim_primary(server, name, start, "primary")
+    # Stale evidence (Refused / NotFound) -> bind under exclusion.
+    return _bind_and_claim(name, start)
 
-    error = server.serverError()
-    if error == SocketError.AddressInUseError:
-        if _is_windows():
-            # Rev 4 rule 2: Windows never removes an endpoint on probes.
-            # Contradictory state (probe stale + listen in-use) = race or
-            # anomaly -> one re-probe for a live winner, else fail closed.
-            outcome2, sock2, error_name2 = _probe(name)
-            if outcome2 is ProbeOutcome.CONNECTED and sock2 is not None:
-                return _complete_secondary(sock2, name, start)
-            return _fail("windows_stale_recovery_unsupported", error_name2)
-        return _guard_r(name, start)
-    # Non-in-use listen failure (missing dir, permissions, ...): rule 1/2.
-    return _fail("not_in_use_no_recovery", error.name)
+
+def _bind_and_claim(name: str, start: float) -> ElectionResult:
+    """Locked bind path: re-probe, listen and claim under exclusion.
+
+    Caller context: reached from :func:`elect` with stale outside-probe
+    evidence (or directly by tests exercising the real contention path).
+    Holding :func:`endpoint_lock` makes the re-probe authoritative — a
+    competitor that bound since the outside probe is observed here and
+    downgraded to secondary — and prevents any participant's ``listen``
+    from landing inside another process's verify/close window.
+    """
+    with endpoint_lock(name):
+        outcome, sock, error_name = _probe(name)
+        if outcome is ProbeOutcome.CONNECTED and sock is not None:
+            # Bound by someone else while we waited for the lock.
+            return _complete_secondary(sock, name, start)
+        if outcome is ProbeOutcome.INCONCLUSIVE:
+            return _fail(f"probe_inconclusive_locked:{error_name}", error_name)
+
+        server = _make_server()
+        if server.listen(name):
+            return _claim_primary(server, name, start, "primary")
+
+        error = server.serverError()
+        if error == SocketError.AddressInUseError:
+            if _is_windows():
+                # Rev 4 rule 2: Windows never removes an endpoint on probes.
+                # Contradictory state (probe stale + listen in-use) = race or
+                # anomaly -> one re-probe for a live winner, else fail closed.
+                outcome2, sock2, error_name2 = _probe(name)
+                if outcome2 is ProbeOutcome.CONNECTED and sock2 is not None:
+                    return _complete_secondary(sock2, name, start)
+                return _fail("windows_stale_recovery_unsupported", error_name2)
+            return _guard_r(name, start)
+        # Non-in-use listen failure (missing dir, permissions, ...): rule 1/2.
+        return _fail("not_in_use_no_recovery", error.name)

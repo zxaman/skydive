@@ -366,3 +366,148 @@ def test_concurrent_startup_race_yields_single_primary() -> None:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="SO_PEERCRED pause point is Linux-only"
+)
+def test_endpoint_lock_serializes_verify_close_window() -> None:
+    """Review round 3: verify -> close must be atomic across processes.
+
+    Choreography (deterministic):
+      1. B takes genuine stale probe evidence on the absent endpoint.
+      2. A runs the real ``--orb`` flow and pauses AFTER its SO_PEERCRED
+         verification - inside the endpoint-lock critical section,
+         before ``server.close()``.
+      3. B attempts the production bind path (``_bind_and_claim``: lock
+         -> re-probe -> listen -> claim). The actual flock mechanism
+         must block B: no bind, no endpoint change while A is paused.
+      4. A resumes: close + re-listen + confirm, then runs its loop.
+      5. B unblocks, re-probes under the lock, resolves to secondary,
+         signals the winner and exits safely.
+    """
+    name = f"pc-agent-orb-t-lock-{uuid.uuid4().hex[:8]}"
+    endpoint = Path("/tmp") / name  # Qt resolves relative names here
+
+    b_src = textwrap.dedent(
+        f"""
+        import sys, time
+        import pc_agent.ui.single_instance as si
+        name = {name!r}
+        outcome, sock, err = si._probe(name)
+        assert outcome is si.ProbeOutcome.STALE, (outcome, err)
+        print("STALE", flush=True)
+        sys.stdin.readline()  # GO: primary is paused holding the lock
+        result = si._bind_and_claim(name, time.perf_counter())
+        print(f"RESULT:{{result.role.value}}:{{result.signal_ok}}", flush=True)
+        sys.exit(0 if result.role.value == "secondary" and result.signal_ok else 1)
+        """
+    )
+    a_src = textwrap.dedent(
+        """
+        import sys
+        import pc_agent.ui.single_instance as si
+        orig = si.linux_peer_pid
+        def paused_verify(sock):
+            r = orig(sock)
+            print("VERIFIED", flush=True)
+            sys.stdin.readline()  # pause INSIDE the endpoint-lock section
+            return r
+        si.linux_peer_pid = paused_verify
+        from pc_agent.__main__ import main
+        sys.exit(main(["--orb"]))
+        """
+    )
+
+    def spawn(src: str) -> subprocess.Popen[str]:
+        env = os.environ.copy()
+        env["PC_AGENT_ORB_SOCKET"] = name
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        return subprocess.Popen(
+            [sys.executable, "-c", src],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def wait_line(proc: subprocess.Popen[str], prefix: str, timeout: float = 20.0) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+            if ready:
+                line = proc.stdout.readline()
+                if line.startswith(prefix):
+                    return line.strip()
+            elif proc.poll() is not None:
+                raise AssertionError(
+                    f"process died (rc={proc.poll()}): {proc.stderr.read()[-600:]}"
+                )
+        raise AssertionError(f"timeout waiting for {prefix!r}")
+
+    competitor = spawn(b_src)
+    primary = spawn(a_src)
+    try:
+        # 1. Genuine stale evidence while the endpoint is absent.
+        assert wait_line(competitor, "STALE") == "STALE"
+
+        # 2. Primary binds, verifies ownership, pauses holding the lock.
+        assert wait_line(primary, "VERIFIED") == "VERIFIED"
+        assert endpoint.exists(), "primary endpoint missing after verify"
+        inode_paused = endpoint.stat().st_ino
+
+        # 3. Competing bind attempt must block on the real flock.
+        competitor.stdin.write("GO\n")
+        competitor.stdin.flush()
+        deadline = time.monotonic() + 1.0
+        early: list[str] = []
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([competitor.stdout], [], [], 0.1)
+            if ready:
+                early.append(competitor.stdout.readline().strip())
+            assert competitor.poll() is None, (
+                f"competitor died during contention: {competitor.stderr.read()[-600:]}"
+            )
+        assert early == [], (
+            f"competitor was NOT blocked by endpoint_lock (early output: {early})"
+        )
+        assert endpoint.stat().st_ino == inode_paused, (
+            "endpoint changed while the primary held the lock"
+        )
+
+        # 4. Resume the primary: close + re-listen + confirm + run loop.
+        primary.stdin.write("GO\n")
+        primary.stdin.flush()
+
+        # 5. Competitor unblocks, resolves secondary, signals, exits 0.
+        result = wait_line(competitor, "RESULT:", timeout=20.0)
+        assert result == "RESULT:secondary:True", result
+        assert competitor.wait(timeout=10) == 0, competitor.stderr.read()[-600:]
+
+        # Winner's endpoint is usable: it received the show_orb signal.
+        received = _wait_for_event("orb_show_orb_received", RECEIPT_TIMEOUT)
+        assert received is not None, "winner never received show_orb"
+
+        # No second primary: exactly one start, and it is the survivor.
+        started = [
+            r
+            for r in _events()
+            if r.get("event") == "orb_app_started" and r.get("socket") == name
+        ]
+        assert len(started) == 1, f"expected one primary, got {len(started)}"
+        assert started[0].get("pid") == primary.pid
+        assert primary.poll() is None, "primary exited unexpectedly"
+
+        # Safe loser exit already asserted (rc 0); now clean primary
+        # shutdown: SIGTERM -> rc 0, endpoint removed by own teardown.
+        primary.terminate()
+        assert primary.wait(timeout=10) == 0, primary.stderr.read()[-600:]
+        assert _wait_for_event("orb_app_quit", 2.0) is not None
+        assert not endpoint.exists(), "endpoint left behind after clean quit"
+    finally:
+        for proc in (competitor, primary):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        endpoint.unlink(missing_ok=True)

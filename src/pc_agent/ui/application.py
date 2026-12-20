@@ -198,10 +198,13 @@ def _teardown(
     # Own-instance guard (rule 3): close/remove only while we still own
     # the endpoint. Qt 6.12 close()/destructor blindly unlinks the path,
     # so after a lost-ownership event we must NOT touch it (ADR-006).
+    # The endpoint lock serializes this unbind against concurrent binds
+    # (close + removeServer is the same check-then-act window).
     if server.isListening() and not state.get("ownership_lost"):
-        server.close()
-        with contextlib.suppress(OSError):
-            QLocalServer.removeServer(name)
+        with single_instance.endpoint_lock(name):
+            server.close()
+            with contextlib.suppress(OSError):
+                QLocalServer.removeServer(name)
     _restore_signal_handlers(previous_handlers)
 
 
@@ -251,12 +254,14 @@ def _confirm_owned_signal(
 def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
     """Create the QApplication, bind/verify the endpoint, run, tear down.
 
-    Sequence (ADR-006): (a) positive ownership proof on POSIX before any
-    close()/rebind — unverifiable → fail closed without touching the
-    server; (b) re-bind under the live event dispatcher — a pre-app
-    ``listen()`` leaves the accept notifier dead so ``newConnection``
-    never fires; (c) signal-based ownership confirm; then the loop with
-    heartbeat (signals) and periodic ownership tick.
+    Sequence (ADR-006): the whole (a)-(c) read-modify-write runs inside
+    the cross-process endpoint lock, so verify -> close -> re-listen ->
+    confirm is atomic against other protocol participants: (a) positive
+    ownership proof on POSIX — unverifiable → fail closed without
+    touching the server; (b) re-bind under the live event dispatcher —
+    a pre-app ``listen()`` leaves the accept notifier dead so
+    ``newConnection`` never fires; (c) signal-based ownership confirm;
+    then the loop with heartbeat (signals) and periodic ownership tick.
     """
     from PySide6.QtWidgets import QApplication  # lazy: GUI only for the primary
 
@@ -265,75 +270,80 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
         app = QApplication(["pc-agent"])
     start = time.perf_counter()
 
-    # (a) Positive ownership proof before ANY close()/rebind: Qt close()
-    # and the destructor blindly unlink the endpoint path, so closing an
-    # endpoint we cannot prove we own may delete another process's live
-    # endpoint. Windows skips this check: named-pipe handles are
-    # process-scoped and close() has no path-unlink semantics there.
-    if sys.platform != "win32":
-        check = QLocalSocket()
-        check.connectToServer(name)
-        if not check.waitForConnected(150):
-            # Cannot reach the endpoint -> cannot prove we own it.
+    # Critical section (ADR-006): hold the endpoint lock across
+    # verify -> close -> re-listen -> confirm. No protocol participant
+    # can bind inside this window, so close() can only unlink our own
+    # binding. flush_and_exit releases the lock via process exit.
+    with single_instance.endpoint_lock(name):
+        # (a) Positive ownership proof before ANY close()/rebind: Qt close()
+        # and the destructor blindly unlink the endpoint path, so closing an
+        # endpoint we cannot prove we own may delete another process's live
+        # endpoint. Windows skips this check: named-pipe handles are
+        # process-scoped and close() has no path-unlink semantics there.
+        if sys.platform != "win32":
+            check = QLocalSocket()
+            check.connectToServer(name)
+            if not check.waitForConnected(150):
+                # Cannot reach the endpoint -> cannot prove we own it.
+                logger.error(
+                    "orb_single_instance_failed",
+                    reason="ownership_check_connect_failed",
+                    error=check.error().name,
+                )
+                _flush_and_exit(1)
+                return 1  # unreachable: flush_and_exit never returns
+            owner = single_instance.linux_peer_pid(check)
+            if owner is None:
+                # e.g. non-Linux POSIX without SO_PEERCRED: fail closed.
+                logger.error(
+                    "orb_single_instance_failed",
+                    reason="ownership_unverifiable",
+                )
+                _flush_and_exit(1)
+                return 1  # unreachable: flush_and_exit never returns
+            if owner != os.getpid():
+                _yield_to_winner(check, name, start, "ownership_lost_at_startup")
+                return 1  # unreachable: _yield_to_winner exits the process
+            with contextlib.suppress(Exception):
+                check.disconnectFromServer()
+
+        # (b) Re-bind so the accept notifier is created under a live
+        # dispatcher. Ownership was proven positive in (a) (POSIX) or is
+        # pipe-safe by construction (Windows) — and atomic under the lock.
+        server.close()
+        if not server.listen(name):
+            error = server.serverError()
+            outcome, sock, error_name = single_instance._probe(name)
+            if outcome is single_instance.ProbeOutcome.CONNECTED and sock is not None:
+                _yield_to_winner(sock, name, start, "rebind_lost")
+                return 1  # unreachable
             logger.error(
                 "orb_single_instance_failed",
-                reason="ownership_check_connect_failed",
-                error=check.error().name,
+                reason="rebind_listen_failed",
+                error=error.name,
+                probe=error_name,
             )
-            _flush_and_exit(1)
-            return 1  # unreachable: flush_and_exit never returns
-        owner = single_instance.linux_peer_pid(check)
-        if owner is None:
-            # e.g. non-Linux POSIX without SO_PEERCRED: fail closed.
+            return 1  # not listening -> dtor is harmless
+
+        wiring = _ServerWiring(server)
+
+        # (c) Confirm we own the fresh binding before running the loop.
+        status, thief = _confirm_owned_signal(server, name, wiring)
+        if status == "lost" and thief is not None:
+            _yield_to_winner(thief, name, start, "ownership_lost_at_startup")
+            return 1  # unreachable
+        if status == "anomaly":
+            # No positive proof of the fresh binding: never close()/destroy
+            # here (a blind unlink could remove another process's endpoint).
+            # Fail closed; any leftover stale file is recovered probe-first
+            # on the next launch (ADR-006).
             logger.error(
                 "orb_single_instance_failed",
                 reason="ownership_unverifiable",
+                socket=name,
             )
             _flush_and_exit(1)
             return 1  # unreachable: flush_and_exit never returns
-        if owner != os.getpid():
-            _yield_to_winner(check, name, start, "ownership_lost_at_startup")
-            return 1  # unreachable: _yield_to_winner exits the process
-        with contextlib.suppress(Exception):
-            check.disconnectFromServer()
-
-    # (b) Re-bind so the accept notifier is created under a live
-    # dispatcher. Ownership was proven positive in (a) (POSIX) or is
-    # pipe-safe by construction (Windows).
-    server.close()
-    if not server.listen(name):
-        error = server.serverError()
-        outcome, sock, error_name = single_instance._probe(name)
-        if outcome is single_instance.ProbeOutcome.CONNECTED and sock is not None:
-            _yield_to_winner(sock, name, start, "rebind_lost")
-            return 1  # unreachable
-        logger.error(
-            "orb_single_instance_failed",
-            reason="rebind_listen_failed",
-            error=error.name,
-            probe=error_name,
-        )
-        return 1  # not listening -> dtor is harmless
-
-    wiring = _ServerWiring(server)
-
-    # (c) Confirm we own the fresh binding before running the loop.
-    status, thief = _confirm_owned_signal(server, name, wiring)
-    if status == "lost" and thief is not None:
-        _yield_to_winner(thief, name, start, "ownership_lost_at_startup")
-        return 1  # unreachable
-    if status == "anomaly":
-        # No positive proof of the fresh binding: never close()/destroy
-        # here (a blind unlink could remove another process's endpoint).
-        # Fail closed; any leftover stale file is recovered probe-first
-        # on the next launch (ADR-006).
-        logger.error(
-            "orb_single_instance_failed",
-            reason="ownership_unverifiable",
-            socket=name,
-        )
-        _flush_and_exit(1)
-        return 1  # unreachable: flush_and_exit never returns
 
     state: dict[str, Any] = {"done": False, "reason": "event_loop_end"}
     state["wiring"] = wiring

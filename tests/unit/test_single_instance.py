@@ -274,8 +274,9 @@ def test_guard_r_identity_change_aborts_removal(
 
     def fake_probe(probe_name: str) -> tuple[ProbeOutcome, QLocalSocket | None, str | None]:
         calls["n"] += 1
-        if calls["n"] == 2:
-            # Endpoint identity changes between Guard-R probes.
+        if calls["n"] == 3:
+            # Probe order: 1 outside, 2 under-lock re-probe, 3 Guard-R's
+            # fresh probe - identity must change between the Guard-R pair.
             path.unlink(missing_ok=True)
             path.write_bytes(b"other")
         return (ProbeOutcome.STALE, None, "ServerNotFoundError")
@@ -286,7 +287,7 @@ def test_guard_r_identity_change_aborts_removal(
         assert result.role is Role.FAILED
         assert result.reason == "stale_identity_changed"
         assert removals == []  # R3: identity mismatch -> never remove
-        assert calls["n"] == 2
+        assert calls["n"] == 3
     finally:
         path.unlink(missing_ok=True)
 
@@ -304,7 +305,9 @@ def test_guard_r_reprobe_inconclusive_aborts_removal(
 
     def fake_probe(probe_name: str) -> tuple[ProbeOutcome, QLocalSocket | None, str | None]:
         calls["n"] += 1
-        if calls["n"] == 1:
+        # 1 outside probe, 2 under-lock re-probe: both stale so elect
+        # reaches Guard-R; 3 is Guard-R's fresh probe -> inconclusive.
+        if calls["n"] < 3:
             return (ProbeOutcome.STALE, None, "ConnectionRefusedError")
         return (ProbeOutcome.INCONCLUSIVE, None, "SocketTimeoutError")
 

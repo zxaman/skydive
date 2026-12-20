@@ -155,6 +155,67 @@ reproducers, not documentation claims).
   SIGBREAK handlers execute at that eval-loop iteration. Verified: a
   running primary exits `rc=0` with `orb_app_quit reason=signal:15`
   within ~200 ms of SIGTERM.
+- **E — endpoint lock: atomic verify→close→re-listen (review round 3).**
+  Verification and `close()` were separate steps — a check-then-act
+  TOCTOU: a competitor holding stale probe evidence could `listen()`
+  (unlinking our endpoint) between our `SO_PEERCRED` check and our
+  `close()`, and our `close()` would then blind-unlink *its* endpoint
+  (reproduced deterministically before this change: a live claimant's
+  endpoint file deleted while the claimant was still running).
+
+  **Mechanism:** one cross-process exclusive lock per endpoint —
+  `flock(LOCK_EX)` on a hash-derived companion file
+  `<tmpdir>/pc-agent-orb-lock-<sha256(name)[:16]>` — held across each
+  entire bind/unbind critical section:
+
+  1. `_run_primary`: lock held across (a) verify → (b) `close()` +
+     re-`listen()` → (c) confirm. `flush_and_exit` paths release the
+     lock via process exit.
+  2. `elect` bind path (`_bind_and_claim`): lock held across a
+     **fresh re-probe** → `listen()` → claim. The unlocked outside
+     probe remains only as the ≤300 ms secondary fast path; the
+     under-lock re-probe is what makes the bind decision authoritative.
+  3. Teardown: lock held across `close()` + `removeServer()` (the same
+     check-then-act window at exit).
+
+  Probes/connects stay lock-free (read-only on the name), so the
+  probe-first design and its timing budgets are unchanged.
+
+  **Why it is safe:** `flock` acquisition is kernel-atomic on local
+  filesystems and is released automatically when the process exits or
+  the fd closes — crash-safe, no stale locks (unlike `O_CREAT|O_EXCL`
+  pid files). With every participant binding only under the lock, no
+  competitor can bind inside another process's [verify … close] window;
+  every interleaving resolves to either "verifier sees the competitor's
+  PID → yields" or "competitor re-probes after release → CONNECTED →
+  secondary". `close()` can therefore only ever unlink our own binding.
+
+  **Platform behaviour:** Linux — full mechanism (flock + SO_PEERCRED,
+  both inside the lock). Windows — `endpoint_lock` is a **no-op**:
+  named-pipe handles have no path-unlink semantics and bind is
+  exclusive; the existing listen-failure branches (elect's
+  `AddressInUse` handling and `_run_primary`'s (b) fallback probe →
+  yield) already resolve races safely. macOS — `flock` works but there
+  is no `SO_PEERCRED`, so a primary still fails closed at step (a)
+  (unchanged from round 2).
+
+  **Limitations:** only protocol participants are serialized — an
+  arbitrary local process can still unlink the path (out of scope, as
+  before); the lock blocks without a timeout by design (holders are
+  bounded to milliseconds in production; a crash releases the lock);
+  the lock file is **never** unlinked (unlinking would split the lock
+  domain across inodes — stale empty `.lock` files persist in `<tmp>`
+  until reboot, harmlessly); same-process re-acquisition would
+  self-deadlock (flock is per open-file-description), so each code
+  path acquires at most once and never nests (elect → `_bind_and_claim`
+  **or** `_run_primary` **or** teardown, sequential).
+
+  Regression test: `test_endpoint_lock_serializes_verify_close_window`
+  — a real primary is paused after verification while holding the
+  lock, a competitor with genuine stale evidence attempts the real
+  `_bind_and_claim` and must block on the flock (mutation-verified:
+  fails when the lock is neutralized), then resolves to a safe
+  secondary exit with exactly one surviving primary.
 
 ## Consequences
 
@@ -197,6 +258,9 @@ reproducers, not documentation claims).
   been destroyed` warning (emitted by pre-app socket operations, fact 7)
   remains an open investigation item for a later Windows run; no global
   Qt-warning suppression was added (explicitly rejected in S2 scope).
+- `endpoint_lock` is a documented **no-op** on Windows; runtime
+  validation of the surrounding race handling there has not been
+  performed (Linux sandbox verification only).
 
 ## Rejected alternatives
 
@@ -211,3 +275,10 @@ reproducers, not documentation claims).
   `SocketAccessError`; Guard-R is tested via the listen seam instead.
 - **Global Qt message-handler suppression for the notifier warning:**
   rejected by scope; recorded for investigation.
+- **Re-check the owning PID immediately before `close()`:** another
+  check-then-act with the identical gap — the window cannot be shrunk
+  to zero, only removed by mutual exclusion (review round 3).
+- **Timing-based retries/sleeps around `close()`:** non-atomic by
+  construction; rejected in favour of `flock`.
+- **`O_CREAT|O_EXCL` pid-file locks:** stale locks after a crash
+  require PID-liveness heuristics; `flock` releases on process exit.
