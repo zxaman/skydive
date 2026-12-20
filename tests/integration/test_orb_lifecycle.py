@@ -10,13 +10,19 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import subprocess
 import sys
+import textwrap
 import time
 import uuid
 from pathlib import Path
 
+import pytest
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
 from pc_agent.config import config_file_path
+from pc_agent.ui.single_instance import CMD_SHOW_ORB, encode_frame
 
 START_TIMEOUT = 15.0
 RECEIPT_TIMEOUT = 10.0
@@ -187,3 +193,176 @@ def test_independent_endpoint_becomes_primary() -> None:
         if child.poll() is None:
             child.kill()
             child.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (S2 round 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX blind-unlink semantics (ADR-006)")
+def test_lost_bind_race_never_unlinks_winners_endpoint() -> None:
+    """Review finding 1: a loser that already listened must exit via
+    flush_and_exit (os._exit) so its QLocalServer destructor never
+    deletes the winner's live endpoint.
+
+    The child runs elect() on an absent endpoint; between its listen()
+    and its ownership confirm, the parent binds (the winner). The real
+    confirm reports ``lost``; the child must signal the winner and exit
+    without destructors.
+    """
+    name = f"pc-agent-orb-t-loser-{uuid.uuid4().hex[:8]}"
+    child_src = textwrap.dedent(
+        """
+        import sys
+
+        import pc_agent.ui.single_instance as si
+
+        original_confirm = si._confirm_ownership
+
+        def sync_confirm(server, endpoint):
+            print("CONFIRMING", flush=True)  # listen() already succeeded
+            sys.stdin.readline()  # wait until the parent binds
+            return original_confirm(server, endpoint)  # real confirm -> lost
+
+        si._confirm_ownership = sync_confirm
+        result = si.elect(sys.argv[1])
+        # Unreachable when the fix works: the loser exits inside elect().
+        print("FellThrough:" + result.role.value, flush=True)
+        sys.exit(99)
+        """
+    )
+    env = os.environ.copy()
+    env["PC_AGENT_ORB_SOCKET"] = name
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_src, name],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    winner: QLocalServer | None = None
+    try:
+        # Child prints CONFIRMING once its listen() succeeded.
+        line = ""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not line:
+            ready, _, _ = select.select([child.stdout], [], [], 0.2)
+            if ready:
+                line = child.stdout.readline()
+            elif child.poll() is not None:
+                break
+        assert line.strip() == "CONFIRMING", (
+            f"unexpected child output {line!r} rc={child.poll()} "
+            f"err={child.stderr.read()[-400:] if child.poll() is not None else 'n/a'}"
+        )
+
+        # Parent becomes the winner: bind over the child's endpoint.
+        winner = QLocalServer()
+        winner.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        assert winner.listen(name), winner.serverError()
+
+        # Release the child to run the REAL ownership confirm (-> lost).
+        child.stdin.write("GO\n")
+        child.stdin.flush()
+        out, err = child.communicate(timeout=20)
+        assert child.returncode == 0, f"loser rc={child.returncode}: {err[-800:]}"
+        assert "FellThrough" not in out, (
+            "loser returned normally - its QLocalServer destructor would run"
+        )
+
+        # The winner's endpoint must still exist and accept the signal.
+        accepted = winner.waitForNewConnection(3000)
+        accepted = accepted[0] if isinstance(accepted, tuple) else accepted
+        assert accepted, "winner's endpoint was destroyed by the loser"
+        conn = winner.nextPendingConnection()
+        assert conn.waitForReadyRead(3000)
+        assert conn.readAll().data() == encode_frame(CMD_SHOW_ORB)
+        conn.disconnectFromServer()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        if winner is not None:
+            winner.close()
+            QLocalServer.removeServer(name)
+
+
+def test_concurrent_startup_race_yields_single_primary() -> None:
+    """Review finding 3: two processes racing from an absent endpoint.
+
+    Exactly one primary must survive, the loser must exit safely (or
+    signal the winner), the winner's endpoint must remain usable, and no
+    second primary may remain active.
+    """
+    name = f"pc-agent-orb-t-race-{uuid.uuid4().hex[:8]}"
+
+    def spawn() -> subprocess.Popen[str]:
+        env = os.environ.copy()
+        env["PC_AGENT_ORB_SOCKET"] = name
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        return subprocess.Popen(
+            [sys.executable, "-m", "pc_agent", "--orb"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    first, second = spawn(), spawn()
+    try:
+        # Wait for one process to settle (exit); the other must survive.
+        deadline = time.monotonic() + 25
+        exited: subprocess.Popen[str] | None = None
+        while time.monotonic() < deadline and exited is None:
+            if first.poll() is not None:
+                exited = first
+            elif second.poll() is not None:
+                exited = second
+            else:
+                time.sleep(0.05)
+        survivor = second if exited is first else first
+        assert exited is not None, (
+            "neither process exited: two primaries would be active"
+        )
+        time.sleep(0.5)  # catch a delayed second exit (double-primary churn)
+        assert survivor.poll() is None, "no surviving primary (both exited)"
+
+        # Exactly one primary started, and it is the survivor.
+        started = [
+            r
+            for r in _events()
+            if r.get("event") == "orb_app_started" and r.get("socket") == name
+        ]
+        assert len(started) == 1, f"expected exactly one primary, got {len(started)}"
+        assert started[0].get("pid") == survivor.pid
+
+        # The loser exited safely: it signaled the winner (rc 0) or failed
+        # closed with a machine-readable reason (rc 1) - never a crash.
+        _out, err = exited.communicate(timeout=10)
+        rc = exited.returncode
+        if rc == 0:
+            assert ("orb_signal_sent" in err) or ("orb_app_quit" in err), err[-800:]
+        else:
+            assert rc == 1, f"unexpected loser exit code {rc}: {err[-800:]}"
+            assert "orb_single_instance_failed" in err, err[-800:]
+
+        # The winner's endpoint remains usable.
+        client = QLocalSocket()
+        client.connectToServer(name)
+        assert client.waitForConnected(3000), client.errorString()
+        client.disconnectFromServer()
+
+        # No second primary remains active.
+        assert survivor.poll() is None
+    finally:
+        for proc in (first, second):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)

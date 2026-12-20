@@ -8,9 +8,12 @@ Real event-loop behavior is covered by tests/integration/.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -174,3 +177,78 @@ def test_version_flag_never_imports_qt() -> None:
     assert "rc=0" in line
     assert "pyside=False" in line, line
     assert "appmod=False" in line, line
+
+
+# ---------------------------------------------------------------------------
+# Review fix 2: positive ownership proof before close()/destructor
+# ---------------------------------------------------------------------------
+
+
+class _Flushed(Exception):
+    """Sentinel: _flush_and_exit was called (process exit in production)."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(f"flush_and_exit({code})")
+        self.code = code
+
+
+def _stub_flush(monkeypatch: pytest.MonkeyPatch, caught: dict[str, int]) -> None:
+    def fake_flush(code: int) -> None:
+        caught["code"] = code
+        raise _Flushed(code)
+
+    monkeypatch.setattr(application, "_flush_and_exit", fake_flush)
+
+
+def _failed_reasons() -> list[object]:
+    return [
+        r.get("reason")
+        for r in _log_records()
+        if r.get("event") == "orb_single_instance_failed"
+    ]
+
+
+def test_run_primary_fails_closed_when_ownership_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review finding 2: peercred unverifiable -> no close(), no unlink."""
+    name = f"pc-agent-orb-t-unverif-{os.getpid()}"
+    server = si_module._make_server()
+    assert server.listen(name)
+    path = Path(tempfile.gettempdir()) / name
+    caught: dict[str, int] = {}
+    _stub_flush(monkeypatch, caught)
+    monkeypatch.setattr(si_module, "linux_peer_pid", lambda sock: None)
+    try:
+        with pytest.raises(_Flushed):
+            application._run_primary(server, name, "primary")
+        assert caught["code"] == 1
+        assert server.isListening(), "server was closed without ownership proof"
+        assert path.exists(), "endpoint was unlinked without ownership proof"
+        assert "ownership_unverifiable" in _failed_reasons()
+    finally:
+        if server.isListening():  # we own it - normal close is safe
+            server.close()
+        si_module.QLocalServer.removeServer(name)
+
+
+def test_run_primary_fails_closed_when_endpoint_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review finding 2: cannot connect -> no close(), no unlink."""
+    unreachable = f"pc-agent-orb-t-nosock-{os.getpid()}"  # no endpoint here
+    held = f"pc-agent-orb-t-held-{os.getpid()}"
+    server = si_module._make_server()
+    assert server.listen(held)
+    caught: dict[str, int] = {}
+    _stub_flush(monkeypatch, caught)
+    try:
+        with pytest.raises(_Flushed):
+            application._run_primary(server, unreachable, "primary")
+        assert caught["code"] == 1
+        assert server.isListening(), "server was closed despite unproven ownership"
+        assert "ownership_check_connect_failed" in _failed_reasons()
+    finally:
+        if server.isListening():  # we own it - normal close is safe
+            server.close()
+        si_module.QLocalServer.removeServer(held)

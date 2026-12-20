@@ -17,7 +17,6 @@ until then. See ``docs/adr/ADR-006-single-instance-and-lifecycle.md``.
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
 import signal
 import sys
@@ -207,15 +206,14 @@ def _teardown(
 
 
 def _flush_and_exit(code: int) -> None:
-    """Flush logs and exit without running Qt/Python destructors.
+    """Loser-safe exit: flush logs, skip Qt/Python destructors (ADR-006).
 
-    Qt 6.12 POSIX ``close()`` and ``~QLocalServer`` blindly unlink the
-    endpoint path — after losing ownership that would delete the winner's
-    live endpoint. ``os._exit`` skips all destructors (ADR-006).
+    Qt 6.12 POSIX ``close()``/``~QLocalServer`` blindly unlink the
+    endpoint path; a process that lost or cannot prove ownership must
+    never run them. Delegates to
+    :func:`pc_agent.ui.single_instance.flush_and_exit`.
     """
-    with contextlib.suppress(Exception):
-        logging.shutdown()
-    os._exit(code)
+    single_instance.flush_and_exit(code)
 
 
 def _yield_to_winner(
@@ -253,8 +251,9 @@ def _confirm_owned_signal(
 def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
     """Create the QApplication, bind/verify the endpoint, run, tear down.
 
-    Sequence (ADR-006): (a) Linux peercred ownership check before any
-    close(); (b) re-bind under the live event dispatcher — a pre-app
+    Sequence (ADR-006): (a) positive ownership proof on POSIX before any
+    close()/rebind — unverifiable → fail closed without touching the
+    server; (b) re-bind under the live event dispatcher — a pre-app
     ``listen()`` leaves the accept notifier dead so ``newConnection``
     never fires; (c) signal-based ownership confirm; then the loop with
     heartbeat (signals) and periodic ownership tick.
@@ -266,21 +265,42 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
         app = QApplication(["pc-agent"])
     start = time.perf_counter()
 
-    # (a) Has anyone stolen the endpoint since elect()? Qt close() would
-    # blindly unlink their file, so check BEFORE touching the server.
-    if sys.platform == "linux":
+    # (a) Positive ownership proof before ANY close()/rebind: Qt close()
+    # and the destructor blindly unlink the endpoint path, so closing an
+    # endpoint we cannot prove we own may delete another process's live
+    # endpoint. Windows skips this check: named-pipe handles are
+    # process-scoped and close() has no path-unlink semantics there.
+    if sys.platform != "win32":
         check = QLocalSocket()
         check.connectToServer(name)
-        if check.waitForConnected(150):
-            owner = single_instance.linux_peer_pid(check)
-            if owner is not None and owner != os.getpid():
-                _yield_to_winner(check, name, start, "ownership_lost_at_startup")
-                return 1  # unreachable; _yield_to_winner exits
+        if not check.waitForConnected(150):
+            # Cannot reach the endpoint -> cannot prove we own it.
+            logger.error(
+                "orb_single_instance_failed",
+                reason="ownership_check_connect_failed",
+                error=check.error().name,
+            )
+            _flush_and_exit(1)
+            return 1  # unreachable: flush_and_exit never returns
+        owner = single_instance.linux_peer_pid(check)
+        if owner is None:
+            # e.g. non-Linux POSIX without SO_PEERCRED: fail closed.
+            logger.error(
+                "orb_single_instance_failed",
+                reason="ownership_unverifiable",
+            )
+            _flush_and_exit(1)
+            return 1  # unreachable: flush_and_exit never returns
+        if owner != os.getpid():
+            _yield_to_winner(check, name, start, "ownership_lost_at_startup")
+            return 1  # unreachable: _yield_to_winner exits the process
         with contextlib.suppress(Exception):
             check.disconnectFromServer()
 
-    # (b) Re-bind so the accept notifier is created under a live dispatcher.
-    server.close()  # we own it (checked above) or the path is gone: safe
+    # (b) Re-bind so the accept notifier is created under a live
+    # dispatcher. Ownership was proven positive in (a) (POSIX) or is
+    # pipe-safe by construction (Windows).
+    server.close()
     if not server.listen(name):
         error = server.serverError()
         outcome, sock, error_name = single_instance._probe(name)
@@ -303,8 +323,17 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
         _yield_to_winner(thief, name, start, "ownership_lost_at_startup")
         return 1  # unreachable
     if status == "anomaly":
-        server.close()  # our own binding (or gone): safe
-        return 1
+        # No positive proof of the fresh binding: never close()/destroy
+        # here (a blind unlink could remove another process's endpoint).
+        # Fail closed; any leftover stale file is recovered probe-first
+        # on the next launch (ADR-006).
+        logger.error(
+            "orb_single_instance_failed",
+            reason="ownership_unverifiable",
+            socket=name,
+        )
+        _flush_and_exit(1)
+        return 1  # unreachable: flush_and_exit never returns
 
     state: dict[str, Any] = {"done": False, "reason": "event_loop_end"}
     state["wiring"] = wiring

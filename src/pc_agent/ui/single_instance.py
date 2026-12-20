@@ -30,6 +30,7 @@ import contextlib
 import getpass
 import hashlib
 import json
+import logging
 import os
 import socket
 import sys
@@ -37,6 +38,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from enum import Enum
+from typing import NoReturn
 
 import structlog
 from PySide6.QtCore import QCoreApplication
@@ -62,6 +64,7 @@ __all__ = [
     "SocketError",
     "elect",
     "encode_frame",
+    "flush_and_exit",
     "linux_peer_pid",
     "parse_frame",
     "socket_name",
@@ -386,19 +389,50 @@ def _fail(reason: str, error: str | None = None) -> ElectionResult:
     return ElectionResult(Role.FAILED, mode="failed", reason=reason)
 
 
+def flush_and_exit(code: int) -> NoReturn:
+    """Flush logs and exit without running Qt/Python destructors.
+
+    Qt 6.12 POSIX ``QLocalServer.close()`` and the destructor **blindly
+    unlink the endpoint path**: a process that lost — or cannot prove it
+    won — the endpoint must never run them, or it would delete the
+    winner's live endpoint (ADR-006). ``os._exit`` skips all
+    destructors; ``logging.shutdown`` flushes the JSON log first.
+    """
+    with contextlib.suppress(Exception):
+        logging.shutdown()
+    os._exit(code)
+
+
 def _claim_primary(
     server: QLocalServer, name: str, start: float, mode: str
 ) -> ElectionResult:
-    """Ownership-confirm a freshly bound server before declaring primary."""
+    """Ownership-confirm a freshly bound server before declaring primary.
+
+    When the confirm reports ``lost``/``anomaly`` the server has already
+    listened, so returning normally would let the caller drop it and run
+    the blind-unlinking destructor (ADR-006). Those paths therefore
+    signal the winner (when known) and leave via :func:`flush_and_exit`
+    instead of returning.
+    """
     status, thief = _confirm_ownership(server, name)
     if status == "owned":
         if mode == "recovered":
             logger.info("orb_single_instance_recovered", socket=name)
         return ElectionResult(Role.PRIMARY, mode=mode, server=server)
     if status == "lost" and thief is not None:
-        # Lost the bind race: the winner owns the path -> signal it instead.
-        return _complete_secondary(thief, name, start)
-    return _fail("ownership_unverifiable")
+        # Lost the bind race: the winner owns the path -> signal it, then
+        # exit without destructors (never close()/GC this server).
+        result = _complete_secondary(thief, name, start)
+        code = 0 if result.signal_ok else 1
+        logger.info(
+            "orb_ownership_yield",
+            socket=name,
+            reason="lost_bind_race",
+            exit_code=code,
+        )
+        flush_and_exit(code)
+    _fail("ownership_unverifiable")
+    flush_and_exit(1)
 
 
 def _guard_r(name: str, start: float) -> ElectionResult:

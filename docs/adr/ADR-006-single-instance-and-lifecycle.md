@@ -124,17 +124,32 @@ reproducers, not documentation claims).
   the endpoint *after* `QApplication` construction (`close()` + `listen()`
   on the same object) and then confirms ownership via the now-live
   `newConnection` signal.
-- **C — loser-safe exits (fact 2).** Before any `close()`/destructor
-  can run, the primary re-verifies ownership: on Linux via `SO_PEERCRED`
-  on a test connection (peer PID vs `os.getpid()`), after rebind via the
-  signal-based confirm. A process that learns it lost yields by sending
-  `show_orb` to the winner and exiting through `os._exit()` (after
-  `logging.shutdown()`), which skips the blind-unlink destructors; a
-  mid-run loss sets `ownership_lost`, which makes teardown skip
-  `close()`/`removeServer()` and exits the same way. A periodic
-  ownership tick (every 2 s: connect, self-accept via `processEvents`,
-  compare `accept_count`) detects mid-run endpoint loss and quits with
-  reason `ownership_lost`.
+- **C — loser-safe exits, positive proof before any close (fact 2).**
+  Three layers, hardened in S2 review round 2:
+  1. **Election level** (`_claim_primary`, server already listening):
+     a `lost` confirm signals the winner and leaves via
+     `flush_and_exit()` (`logging.shutdown()` + `os._exit`); an
+     `anomaly` (cannot verify right after our own bind) logs
+     `orb_single_instance_failed reason=ownership_unverifiable` and
+     `flush_and_exit(1)`. Neither path may return normally — the caller
+     would drop the `QLocalServer` and its destructor would blind-unlink
+     the winner's endpoint.
+  2. **`_run_primary` step (a):** positive ownership proof is required
+     before *any* `close()`/rebind. On POSIX a test connection must
+     succeed **and** `SO_PEERCRED` must return our own PID (Linux);
+     connect failure → `ownership_check_connect_failed`, unverifiable
+     owner (incl. non-Linux POSIX without `SO_PEERCRED`) →
+     `ownership_unverifiable` — both fail closed via `_flush_and_exit(1)`
+     without touching the server (any leftover stale file is recovered
+     probe-first on the next launch). Only a proven own PID reaches
+     `close()`+re-listen. Windows skips the check: pipe handles are
+     process-scoped, `close()` has no path-unlink semantics. Step (c)'s
+     post-rebind `anomaly` likewise fails closed without `close()`.
+  3. **Mid-run:** the signal-based confirm after rebind, plus a
+     periodic ownership tick (every 2 s: connect, self-accept via
+     `processEvents`, compare `accept_count`) — a loss sets
+     `ownership_lost`, which makes teardown skip `close()`/
+     `removeServer()` and exits through `os._exit`, never destructors.
 - **D — heartbeat for signal delivery (fact 5).** The primary runs a
   200 ms `QTimer` with a no-op Python slot; pending SIGINT/SIGTERM/
   SIGBREAK handlers execute at that eval-loop iteration. Verified: a
@@ -174,7 +189,10 @@ reproducers, not documentation claims).
 - `SO_PEERCRED` is Linux-only; on Windows the pipe endpoint is
   process-scoped (no path-unlink hazard), and C's confirm runs via the
   signal-based check after rebind. macOS lacks `SO_PEERCRED` (it would
-  need `LOCAL_PEERCRED`); not a target platform, noted as a limitation.
+  need `LOCAL_PEERCRED`): by design (C.2) a primary there **fails
+  closed** with `ownership_unverifiable` instead of risking an unlink —
+  macOS is not a target platform, and enabling it later requires
+  `LOCAL_PEERCRED` (or equivalent positive proof) support.
 - The `QSocketNotifier: current thread's event dispatcher has already
   been destroyed` warning (emitted by pre-app socket operations, fact 7)
   remains an open investigation item for a later Windows run; no global
