@@ -398,7 +398,7 @@ def _open_lock_file(name: str, dir_fd: int) -> int:
 
 
 def _mutex_name(name: str) -> str:
-    """Kernel-object name for the Windows endpoint lock (round 6/7).
+    r"""Kernel-object name for the Windows endpoint lock (round 6/7).
 
     ``Global\\pc-agent-orb-lock-<sha256(name)[:16]>`` — the same digest
     identity as the POSIX lock file (``_lock_file_name``), so every
@@ -408,8 +408,8 @@ def _mutex_name(name: str) -> str:
     is environment-independent (Qt's pipe location follows no temp env
     either: pipe names are explicit, not path-derived).
 
-    **Always** ``Global\\`` (round 7): Qt's endpoint is
-    ``\\.\pipe\\<name>``, a single machine-wide NPFS namespace visible
+    **Always** ``Global\`` (round 7): Qt's endpoint is
+    ``\\.\pipe\<name>``, a single machine-wide NPFS namespace visible
     from every session, so the lock must be machine-wide too. A
     session-local name would put competing sessions on *different*
     mutex objects while they race for the *same* endpoint.
@@ -442,7 +442,7 @@ def _windows_mutex_api() -> tuple[Any, Any]:
 
 
 def _windows_mutex_acquire(name: str, timeout_ms: int) -> int:
-    """Acquire the named mutex for *name*; fail closed on any error.
+    r"""Acquire the named mutex for *name*; fail closed on any error.
 
     ``CreateMutexW`` + ``WaitForSingleObject`` give flock-equivalent
     semantics: kernel-atomic exclusion, ownership released automatically
@@ -451,8 +451,8 @@ def _windows_mutex_acquire(name: str, timeout_ms: int) -> int:
     counts as acquired.
 
     Round 7: **exactly one** ``CreateMutexW`` attempt, always on the
-    ``Global\\`` name — **no session-local fallback**. The endpoint
-    (``\\.\pipe\\<name>``) is machine-wide across sessions while a
+    ``Global\`` name — **no session-local fallback**. The endpoint
+    (``\\.\pipe\<name>``) is machine-wide across sessions while a
     session-local mutex is not, so falling back would let two sessions
     hold different locks while competing for the same endpoint
     (fail-open). If the Global object cannot be created/opened (DACL
@@ -507,7 +507,7 @@ def _endpoint_lock_windows(name: str) -> Iterator[None]:
 
 @contextmanager
 def endpoint_lock(name: str) -> Iterator[None]:
-    """Cross-process mutex serializing endpoint bind/unbind (ADR-006).
+    r"""Cross-process mutex serializing endpoint bind/unbind (ADR-006).
 
     Every operation that *creates or destroys* the endpoint binding
     (``listen()``/``close()``/``removeServer()``) must hold this lock,
@@ -537,7 +537,7 @@ def endpoint_lock(name: str) -> Iterator[None]:
     bind and the confirm step was nondeterministic. The mutex restores
     the same serialization the flock provides on POSIX; ownership is
     released on process exit/crash (``WAIT_ABANDONED`` is treated as
-    acquired). Round 7: the mutex name is **always** ``Global\\`` with
+    acquired). Round 7: the mutex name is **always** ``Global\`` with
     no session-local fallback — the endpoint lives in the machine-wide
     ``\\.\pipe\`` namespace, so any Global-creation failure fails
     closed (``endpoint_lock_unavailable:*``) instead of silently
