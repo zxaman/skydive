@@ -59,6 +59,7 @@ __all__ = [
     "MAX_FRAME_BYTES",
     "PROTOCOL_VERSION",
     "SEND_TIMEOUT_MS",
+    "SIGNAL_DELIVERY_BUDGET_MS",
     "ElectionResult",
     "Frame",
     "FrameError",
@@ -82,6 +83,14 @@ ALLOWED_COMMANDS = frozenset({CMD_SHOW_ORB})
 MAX_FRAME_BYTES = 4096
 CONNECT_TIMEOUT_MS = 200  # probe budget (S2 plan Rev 4)
 SEND_TIMEOUT_MS = 100  # send budget; total <= 300 ms
+# Windows delivery budget (round 11): a zero-buffer pipe write completes
+# only when the primary READS it, and the primary's QApplication cold
+# start on Windows (observed ~300-500 ms) outlasts the <=300 ms
+# fast-path attempts — both timed out at 100 ms while the winner was
+# still starting (round-10 Windows race failure). The fast path is
+# unchanged (already-reading primary: first write completes in ms); this
+# bounds only the slow path, including a wedged winner.
+SIGNAL_DELIVERY_BUDGET_MS = 2000
 SOCKET_ENV_VAR = "PC_AGENT_ORB_SOCKET"
 SOCKET_PREFIX = "pc-agent-orb"
 
@@ -819,20 +828,51 @@ def _complete_secondary(
     if not sent and sys.platform == "win32":
         # Windows named pipes are created with a zero-byte buffer
         # (qtbase qlocalserver_win.cpp: BUFSIZE 0): a write completes
-        # only when the reader consumes it, and a primary that has not
-        # reached its event yet — or whose pre-rebind listener was
-        # closed under us by step (b) — makes the first attempt fail.
-        # One bounded retry on a fresh connection: by then the primary
-        # is on its post-rebind endpoint and reading. Success-path
+        # only when the reader consumes it. Two failure shapes (round
+        # 11, root-caused from the round-10 Windows race failure):
+        # (1) the primary has not reached its event loop yet — its
+        # QApplication cold start outlasts the <=300 ms fast-path
+        # attempts (both timed out with the connection healthy,
+        # errorString "Unknown error"): the queued write completes the
+        # moment the primary reads, so KEEP WAITING on a live
+        # connection instead of abandoning it;
+        # (2) the pre-rebind listener was closed under us by step (b):
+        # the connection is dead — reconnect to the post-rebind
+        # endpoint and write again (round-6 W6).
+        # Total wait is bounded by SIGNAL_DELIVERY_BUDGET_MS; when the
+        # primary is already reading the first write completes in
+        # milliseconds and none of this slow path runs. Success-path
         # timing (and POSIX behavior) are unchanged; show_orb is
         # idempotent so a late-completing first frame is harmless.
-        with contextlib.suppress(Exception):
-            sock.disconnectFromServer()
-        outcome, fresh, _ = _probe(name)
-        if outcome is ProbeOutcome.CONNECTED and fresh is not None:
-            sock = fresh
-            retried, retry_ms, retry_error = _send_show_orb(fresh)
-            sent, send_ms, error = retried, send_ms + retry_ms, retry_error
+        deadline = time.perf_counter() + SIGNAL_DELIVERY_BUDGET_MS / 1000.0
+        while not sent and time.perf_counter() < deadline:
+            if sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                # Live connection with data queued: wait for the reader.
+                sock.waitForBytesWritten(SEND_TIMEOUT_MS)
+                if (
+                    sock.bytesToWrite() == 0
+                    and sock.state()
+                    == QLocalSocket.LocalSocketState.ConnectedState
+                ):
+                    sent, error = True, None
+                else:
+                    error = "delivery_timeout"
+            else:
+                # Connection died (typically the step-(b) rebind):
+                # fresh connection, write again.
+                with contextlib.suppress(Exception):
+                    sock.disconnectFromServer()
+                outcome, fresh, probe_error = _probe(name)
+                if outcome is ProbeOutcome.CONNECTED and fresh is not None:
+                    sock = fresh
+                    retried, retry_ms, retry_error = _send_show_orb(fresh)
+                    send_ms += retry_ms
+                    sent, error = retried, retry_error
+                else:
+                    # Cannot reach the primary at all: fail closed with
+                    # a machine-readable signal_send_failed:<error>.
+                    error = probe_error or "reconnect_failed"
+                    break
     with contextlib.suppress(Exception):
         sock.disconnectFromServer()
     elapsed_ms = (time.perf_counter() - start) * 1000

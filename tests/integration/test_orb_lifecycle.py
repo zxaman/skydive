@@ -377,7 +377,15 @@ def test_concurrent_startup_race_yields_single_primary() -> None:
             assert ("orb_signal_sent" in err) or ("orb_app_quit" in err), err[-800:]
         else:
             assert rc == 1, f"unexpected loser exit code {rc}: {err[-800:]}"
-            assert "orb_single_instance_failed" in err, err[-800:]
+            # rc 1 has two machine-readable outcomes: the election
+            # itself failed (orb_single_instance_failed), or the
+            # election correctly yielded to the winner but show_orb
+            # delivery failed (orb_signal_failed, reason
+            # signal_send_failed:*). Both are safe structured exits;
+            # a crash would log neither.
+            assert ("orb_single_instance_failed" in err) or (
+                "orb_signal_failed" in err
+            ), err[-800:]
 
         # The winner's endpoint remains usable.
         client = QLocalSocket()

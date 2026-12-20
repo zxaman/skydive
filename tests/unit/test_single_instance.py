@@ -969,6 +969,161 @@ def test_send_show_orb_fails_on_dead_connection() -> None:
                 app.processEvents()
 
 
+class _ScriptedSocket:
+    """Minimal QLocalSocket stand-in for the win32 delivery loop.
+
+    Models the two shapes the loop must handle: a live connection whose
+    queued write completes only after N reader-waits, and a dead
+    connection (step-(b) rebind) that must trigger a reconnect.
+    """
+
+    def __init__(self, alive: bool, drain_after: int | None = None) -> None:
+        self._alive = alive
+        self._drain_after = drain_after
+        self.waits = 0
+        self.disconnected = False
+
+    def state(self) -> object:
+        if self._alive:
+            return QLocalSocket.LocalSocketState.ConnectedState
+        return QLocalSocket.LocalSocketState.UnconnectedState
+
+    def bytesToWrite(self) -> int:
+        if self._drain_after is not None and self.waits >= self._drain_after:
+            return 0
+        return 1024
+
+    def waitForBytesWritten(self, _ms: int) -> bool:
+        self.waits += 1
+        return self.bytesToWrite() == 0
+
+    def disconnectFromServer(self) -> None:
+        self.disconnected = True
+        self._alive = False
+
+
+def _stub_qcoreapplication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep _complete_secondary from creating a QCoreApplication in-process."""
+
+    class _StubApp:
+        @staticmethod
+        def instance() -> _StubApp:
+            return _StubApp()
+
+    monkeypatch.setattr(single_instance, "QCoreApplication", _StubApp)
+
+
+def test_win32_delivery_waits_for_slow_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live connection + queued write: wait for the reader, never drop it.
+
+    Round 11 root cause: both fast-path attempts timed out at 100 ms
+    while the winner was still constructing its QApplication; the old
+    code abandoned a healthy connection whose write would have
+    completed the moment the primary read it.
+    """
+    _stub_qcoreapplication(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    sock = _ScriptedSocket(alive=True, drain_after=2)
+    sends: list[object] = []
+
+    def fake_send(s: object) -> tuple[bool, float, str | None]:
+        sends.append(s)
+        return (False, 1.0, "Unknown error")
+
+    def no_probe(_name: str) -> object:
+        raise AssertionError("must not reconnect while the connection is live")
+
+    monkeypatch.setattr(single_instance, "_send_show_orb", fake_send)
+    monkeypatch.setattr(single_instance, "_probe", no_probe)
+    result = single_instance._complete_secondary(
+        sock, "pc-agent-orb-t-deliv-wait", time.perf_counter()
+    )
+    assert result.role is Role.SECONDARY
+    assert result.signal_ok is True, result.reason
+    assert len(sends) == 1  # no reconnect on the live path
+    assert sock.waits == 2  # waited until the reader drained the queue
+
+
+def test_win32_delivery_reconnects_after_rebind_death(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dead connection (step-(b) rebind): reconnect and deliver (W6)."""
+    _stub_qcoreapplication(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    dead = _ScriptedSocket(alive=False)
+    fresh = _ScriptedSocket(alive=True, drain_after=1)
+    sends: list[object] = []
+
+    def fake_send(s: object) -> tuple[bool, float, str | None]:
+        sends.append(s)
+        return (False, 1.0, "Unknown error")
+
+    probes: list[str] = []
+
+    def fake_probe(name: str) -> tuple[ProbeOutcome, object, str | None]:
+        probes.append(name)
+        return (ProbeOutcome.CONNECTED, fresh, None)
+
+    monkeypatch.setattr(single_instance, "_send_show_orb", fake_send)
+    monkeypatch.setattr(single_instance, "_probe", fake_probe)
+    result = single_instance._complete_secondary(
+        dead, "pc-agent-orb-t-deliv-rebind", time.perf_counter()
+    )
+    assert result.signal_ok is True, result.reason
+    assert len(probes) == 1
+    assert dead.disconnected
+    assert len(sends) == 2  # initial + one after reconnect
+
+
+def test_win32_delivery_fails_closed_when_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unreachable primary: bounded exit with signal_send_failed:<error>."""
+    _stub_qcoreapplication(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    dead = _ScriptedSocket(alive=False)
+
+    def fake_send(_s: object) -> tuple[bool, float, str | None]:
+        return (False, 1.0, "Unknown error")
+
+    def fake_probe(_name: str) -> tuple[ProbeOutcome, object, str | None]:
+        return (ProbeOutcome.STALE, None, "ServerNotFoundError")
+
+    monkeypatch.setattr(single_instance, "_send_show_orb", fake_send)
+    monkeypatch.setattr(single_instance, "_probe", fake_probe)
+    result = single_instance._complete_secondary(
+        dead, "pc-agent-orb-t-deliv-gone", time.perf_counter()
+    )
+    assert result.role is Role.SECONDARY
+    assert result.signal_ok is False
+    assert result.reason == "signal_send_failed:ServerNotFoundError"
+
+
+def test_win32_delivery_budget_bounds_slow_reader_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged winner must not hang the loser: bounded budget, fail closed."""
+    _stub_qcoreapplication(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(single_instance, "SIGNAL_DELIVERY_BUDGET_MS", 50)
+    sock = _ScriptedSocket(alive=True, drain_after=None)  # never drains
+
+    def fake_send(_s: object) -> tuple[bool, float, str | None]:
+        return (False, 1.0, "Unknown error")
+
+    def no_probe(_name: str) -> object:
+        raise AssertionError("live connection must not trigger reconnect")
+
+    monkeypatch.setattr(single_instance, "_send_show_orb", fake_send)
+    monkeypatch.setattr(single_instance, "_probe", no_probe)
+    result = single_instance._complete_secondary(
+        sock, "pc-agent-orb-t-deliv-budget", time.perf_counter()
+    )
+    assert result.signal_ok is False
+    assert result.reason == "signal_send_failed:delivery_timeout"
+    assert sock.waits >= 1
+
+
 def test_mutex_name_is_environment_independent() -> None:
     """The Windows named-mutex identity must not depend on TMPDIR/TEMP/TMP.
 
