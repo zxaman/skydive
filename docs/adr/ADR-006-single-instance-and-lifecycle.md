@@ -155,7 +155,7 @@ reproducers, not documentation claims).
   SIGBREAK handlers execute at that eval-loop iteration. Verified: a
   running primary exits `rc=0` with `orb_app_quit reason=signal:15`
   within ~200 ms of SIGTERM.
-- **E — endpoint lock: atomic verify→close→re-listen (review rounds 3–4).**
+- **E — endpoint lock: atomic verify→close→re-listen (review rounds 3–5).**
   Verification and `close()` were separate steps — a check-then-act
   TOCTOU: a competitor holding stale probe evidence could `listen()`
   (unlinking our endpoint) between our `SO_PEERCRED` check and our
@@ -182,17 +182,36 @@ reproducers, not documentation claims).
   the lock identity is the digest, so it need not sit beside the
   endpoint.
 
-  **Lock-file security (review round 4):**
-  - The parent (`<home>/.cache`) is not world-writable, so another
-    user cannot pre-create, replace, or symlink lock files into our
-    domain — cross-user pre-creation/DoS in shared temp dirs is
-    structurally excluded.
-  - Creation: atomic `O_CREAT|O_EXCL` (POSIX refuses an existing
-    symlink) with mode `0600` (restrictive; umask only narrows).
-  - Reopen: `O_NOFOLLOW`, then `fstat` validation of the fd — must be
-    a regular file, owned by our uid, and not group/other-writable.
-    Any violation (or `ELOOP` on a symlink) raises → **fail closed**:
-    the process never binds without mutual exclusion.
+  **Lock-file security (review rounds 4–5):**
+  - *Complete directory trust chain* — validated on every acquisition,
+    every link checked, never assumed: (1) passwd-derived home,
+    (2) `.cache`, (3) `pc-agent` leaf. Each component is opened with
+    `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` and validated via `fstat`:
+    must be a directory, owned by our uid, and not group/other-writable.
+    A symlink anywhere in the chain is rejected (`ELOOP`), a
+    foreign-owned or group/other-writable component is rejected
+    (`foreign_owner`/`insecure_permissions`) — we never chmod a
+    directory we did not just create, and never follow a planted
+    symlink. The leaf is created `0700` (missing components) or
+    validated as-is; a normal user setup (`~/.cache` at `0755`,
+    user-owned) is accepted unchanged.
+  - *No path-component substitution races* — after the home is opened,
+    every subsequent step (`.cache`, `pc-agent`, the lock file itself)
+    is `dir_fd`-relative (`openat`/`mkdirat`): the kernel resolves
+    against the pinned, validated parent inode, so a component cannot
+    be swapped between validation and use. All intermediate fds are
+    closed on every path (including errors).
+  - *Required security flags are mandatory* — `O_NOFOLLOW` and
+    `O_DIRECTORY` are checked for presence; if either is missing the
+    lock fails closed (`missing_required_open_flags`) instead of
+    silently substituting `0` (round 4's defect). Both flags are
+    POSIX.1-2008/BSD/Linux/macOS standard; Windows never reaches this
+    code (the no-op branch runs first).
+  - Lock *file* properties (round 4): creation is atomic
+    `O_CREAT|O_EXCL` with mode `0600` (umask only narrows); reopen is
+    `O_NOFOLLOW` + `fstat` — regular file, our uid, not
+    group/other-writable; any violation (or `ELOOP`) raises →
+    **fail closed**: the process never binds without mutual exclusion.
   - The lock file is **never unlinked** while any process could hold
     or acquire it (see limitations).
 
@@ -233,9 +252,16 @@ reproducers, not documentation claims).
   bounded to milliseconds in production; a crash releases the lock);
   the lock file is **never** unlinked (unlinking would split the lock
   domain across inodes — stale lock files persist harmlessly in the
-  private per-user directory); the lock location assumes a local
-  passwd DB and local filesystem (network homes/NFS would weaken
-  `flock` — out of scope for this desktop app); same-process
+  private per-user directory); the trust chain is validated from the
+  passwd-derived home downward — system ancestors above it (`/`,
+  `/home`) are assumed system-owned, as on normal Linux desktop
+  installs; a same-uid adversary can always alter the user's own files
+  (standard desktop threat-model boundary — out of scope); the lock
+  location assumes a local passwd DB and local filesystem (network
+  homes/NFS would weaken `flock` — out of scope for this desktop
+  app); a group/other-writable home or `~/.cache` fails closed rather
+  than being repaired (never chmod shared directories);
+  same-process
   re-acquisition would
   self-deadlock (flock is per open-file-description), so each code
   path acquires at most once and never nests (elect → `_bind_and_claim`
@@ -255,6 +281,21 @@ reproducers, not documentation claims).
     fails closed and the target is never touched.
   - `test_endpoint_lock_refuses_non_regular_file` — a FIFO at the lock
     path fails closed.
+  - `test_lock_directory_normal_user_setup` — fresh home (creates
+    `0700` chain) and existing normal `0755` `.cache` both work;
+    `endpoint_lock` end-to-end; `.cache` never chmod'd.
+  - `test_lock_directory_rejects_cache_symlink` — `.cache` symlink →
+    fail closed, target untouched.
+  - `test_lock_directory_rejects_unsafe_cache_permissions` — `0777`
+    `.cache` → `insecure_permissions`.
+  - `test_lock_directory_rejects_foreign_cache_owner` — root-owned
+    `.cache` → `foreign_owner` (staged via passwordless sudo; skipped
+    where privileges are unavailable).
+  - `test_lock_directory_rejects_foreign_home` — group/other-writable
+    home → fail closed.
+  - `test_endpoint_lock_fails_closed_without_nofollow_flag` /
+    `..._odirectory_flag` — deleting either flag from `os` →
+    `missing_required_open_flags` (never a silent `0`).
 
 ## Consequences
 

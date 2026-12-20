@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -532,3 +533,129 @@ def test_endpoint_lock_refuses_non_regular_file() -> None:
             pass  # unreachable: validation must fail closed
     finally:
         path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Lock-directory trust chain (review round 5)
+# ---------------------------------------------------------------------------
+
+
+def _fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the passwd-home lookup at a private temp directory."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(single_instance, "_passwd_home", lambda: str(home))
+    return home
+
+
+def test_lock_directory_normal_user_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A safe, ordinary user directory setup keeps working end to end."""
+    home = _fake_home(tmp_path, monkeypatch)
+
+    # Fresh home: .cache and the leaf are created private (0700).
+    fd = single_instance._lock_directory()
+    try:
+        assert stat.S_ISDIR(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+    cache = home / ".cache"
+    leaf = cache / "pc-agent"
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+    assert stat.S_IMODE(leaf.stat().st_mode) == 0o700
+
+    # Existing normal .cache (0755, user-owned) is accepted unchanged.
+    leaf.rmdir()
+    cache.chmod(0o755)
+    fd = single_instance._lock_directory()
+    os.close(fd)
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o755  # never chmod'd
+
+    # Full production path: endpoint_lock works against this home.
+    with single_instance.endpoint_lock("pc-agent-orb-normal-setup"):
+        pass
+    lock_file = cache / "pc-agent" / single_instance._lock_file_name(
+        "pc-agent-orb-normal-setup"
+    )
+    assert lock_file.is_file()
+
+
+def test_lock_directory_rejects_cache_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A symlinked .cache must not be followed (O_NOFOLLOW -> fail closed)."""
+    home = _fake_home(tmp_path, monkeypatch)
+    evil = tmp_path / "evil-target"
+    evil.mkdir()
+    (home / ".cache").symlink_to(evil)
+    with pytest.raises(RuntimeError, match="endpoint_lock_unavailable"):
+        single_instance._lock_directory()
+    # The symlink was not followed: nothing was created in the target.
+    assert list(evil.iterdir()) == []
+
+
+def test_lock_directory_rejects_unsafe_cache_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A group/other-writable .cache is rejected, not trusted."""
+    home = _fake_home(tmp_path, monkeypatch)
+    cache = home / ".cache"
+    cache.mkdir()
+    cache.chmod(0o777)
+    with pytest.raises(RuntimeError, match="insecure_permissions"):
+        single_instance._lock_directory()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership semantics")
+def test_lock_directory_rejects_foreign_cache_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A .cache owned by another user is rejected (needs root to stage)."""
+    home = _fake_home(tmp_path, monkeypatch)
+    cache = home / ".cache"
+    cache.mkdir()
+    sudo = shutil.which("sudo")
+    if sudo is None or subprocess.run([sudo, "-n", "true"], check=False).returncode != 0:
+        pytest.skip("passwordless sudo unavailable; cannot stage foreign ownership")
+    uid, gid = os.getuid(), os.getgid()
+    try:
+        subprocess.run([sudo, "-n", "chown", "0:0", str(cache)], check=True)
+        with pytest.raises(RuntimeError, match="foreign_owner"):
+            single_instance._lock_directory()
+    finally:
+        subprocess.run([sudo, "-n", "chown", f"{uid}:{gid}", str(cache)], check=True)
+
+
+def test_lock_directory_rejects_foreign_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The passwd home itself is validated, not assumed (safe-perm check).
+
+    Ownership staging requires root (covered for .cache above); here the
+    home is made group/other-writable, which must also be rejected.
+    """
+    home = _fake_home(tmp_path, monkeypatch)
+    home.chmod(0o777)
+    with pytest.raises(RuntimeError, match="insecure_permissions"):
+        single_instance._lock_directory()
+
+
+def test_endpoint_lock_fails_closed_without_nofollow_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing O_NOFOLLOW must fail closed — never silently substitute 0."""
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+    with (
+        pytest.raises(RuntimeError, match="missing_required_open_flags"),
+        single_instance.endpoint_lock("pc-agent-orb-flag-test"),
+    ):
+        pass  # unreachable: flags check runs before any open
+
+
+def test_endpoint_lock_fails_closed_without_odirectory_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing O_DIRECTORY must fail closed the same way."""
+    monkeypatch.delattr(os, "O_DIRECTORY")
+    with (
+        pytest.raises(RuntimeError, match="missing_required_open_flags"),
+        single_instance.endpoint_lock("pc-agent-orb-flag-test"),
+    ):
+        pass  # unreachable: flags check runs before any open
