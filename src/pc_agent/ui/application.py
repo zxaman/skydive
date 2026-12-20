@@ -19,7 +19,6 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
-import sys
 import time
 from functools import partial
 from typing import Any
@@ -68,6 +67,11 @@ class _ServerWiring:
         # Note: PySide6 6.12 QLocalServer exposes no error signal; listen
         # errors surface via serverError() in elect() (ADR-006).
         server.newConnection.connect(self._on_new_connection)
+        # Round 10: connections accepted before this wiring existed
+        # (startup confirm / pre-rebind accepts) already fired
+        # newConnection with no slot connected — drain them now so their
+        # in-flight signal data is read instead of orphaned.
+        self._on_new_connection()
 
     def _on_new_connection(self) -> None:
         while self._server.hasPendingConnections():
@@ -100,6 +104,25 @@ class _ServerWiring:
         self._buffers.pop(conn, None)
         with contextlib.suppress(RuntimeError):
             conn.deleteLater()
+
+    def close_all_connections(self) -> None:
+        """Close every accepted connection this server handed out.
+
+        ``QLocalServer.close()`` explicitly does **not** touch
+        already-accepted connections ("Existing connections are not
+        affected" — qtbase qlocalserver.cpp), and ``removeServer()`` is
+        a no-op on Windows, so a lingering accepted handle keeps the
+        named-pipe object alive after teardown: the next process's
+        probe then hits ``ERROR_PIPE_BUSY`` (5 s ``WaitNamedPipe``)
+        and fails closed. Closing our own connections in teardown
+        releases every handle so the pipe name disappears. Safe on
+        POSIX too (disconnecting our own sockets at exit is normal
+        cleanup).
+        """
+        for conn in list(self._buffers):
+            with contextlib.suppress(Exception):
+                conn.disconnectFromServer()
+        self._buffers.clear()
 
     def _drop(self, conn: QLocalSocket) -> None:
         self._buffers.pop(conn, None)
@@ -202,6 +225,12 @@ def _teardown(
     # (close + removeServer is the same check-then-act window).
     if server.isListening() and not state.get("ownership_lost"):
         with single_instance.endpoint_lock(name):
+            wiring = state.get("wiring")
+            if wiring is not None:
+                # Release accepted-connection handles BEFORE close():
+                # close() spares them, and on Windows a lingering
+                # handle keeps the pipe name alive for the next run.
+                wiring.close_all_connections()
             server.close()
             with contextlib.suppress(OSError):
                 QLocalServer.removeServer(name)
@@ -257,8 +286,9 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
     Sequence (ADR-006): the whole (a)-(c) read-modify-write runs inside
     the cross-process endpoint lock, so verify -> close -> re-listen ->
     confirm is atomic against other protocol participants: (a) positive
-    ownership proof on POSIX — unverifiable → fail closed without
-    touching the server; (b) re-bind under the live event dispatcher —
+    ownership proof on every platform (SO_PEERCRED / Windows named-pipe
+    server PID) — unverifiable → fail closed without touching the
+    server; (b) re-bind under the live event dispatcher —
     a pre-app ``listen()`` leaves the accept notifier dead so
     ``newConnection`` never fires; (c) signal-based ownership confirm;
     then the loop with heartbeat (signals) and periodic ownership tick.
@@ -275,41 +305,57 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
     # can bind inside this window, so close() can only unlink our own
     # binding. flush_and_exit releases the lock via process exit.
     with single_instance.endpoint_lock(name):
-        # (a) Positive ownership proof before ANY close()/rebind: Qt close()
-        # and the destructor blindly unlink the endpoint path, so closing an
-        # endpoint we cannot prove we own may delete another process's live
-        # endpoint. Windows skips this check: named-pipe handles are
-        # process-scoped and close() has no path-unlink semantics there.
-        if sys.platform != "win32":
-            check = QLocalSocket()
-            check.connectToServer(name)
-            if not check.waitForConnected(150):
-                # Cannot reach the endpoint -> cannot prove we own it.
-                logger.error(
-                    "orb_single_instance_failed",
-                    reason="ownership_check_connect_failed",
-                    error=check.error().name,
-                )
-                _flush_and_exit(1)
-                return 1  # unreachable: flush_and_exit never returns
-            owner = single_instance.linux_peer_pid(check)
-            if owner is None:
-                # e.g. non-Linux POSIX without SO_PEERCRED: fail closed.
-                logger.error(
-                    "orb_single_instance_failed",
-                    reason="ownership_unverifiable",
-                )
-                _flush_and_exit(1)
-                return 1  # unreachable: flush_and_exit never returns
-            if owner != os.getpid():
-                _yield_to_winner(check, name, start, "ownership_lost_at_startup")
-                return 1  # unreachable: _yield_to_winner exits the process
-            with contextlib.suppress(Exception):
-                check.disconnectFromServer()
+        # (a) Positive ownership proof before ANY close()/rebind. Qt
+        # close() and the destructor blindly unlink the endpoint path on
+        # POSIX, so closing an endpoint we cannot prove we own may delete
+        # another process's live endpoint; on Windows close() only drops
+        # our own pipe handles, but an unproven binding still means we
+        # may not be the owner (Qt's listen() is not name-exclusive
+        # there) — so the proof runs on every platform: connect, then
+        # read the server's PID (SO_PEERCRED on Linux,
+        # GetNamedPipeServerProcessId on Windows). No proof -> fail
+        # closed; proof of someone else -> yield to the winner.
+        check = QLocalSocket()
+        check.connectToServer(name)
+        if not check.waitForConnected(150):
+            # Cannot reach the endpoint -> cannot prove we own it.
+            logger.error(
+                "orb_single_instance_failed",
+                reason="ownership_check_connect_failed",
+                error=check.error().name,
+            )
+            _flush_and_exit(1)
+            return 1  # unreachable: flush_and_exit never returns
+        owner = single_instance.endpoint_peer_pid(check)
+        if owner is None:
+            # No peer-PID facility (non-Linux POSIX without
+            # SO_PEERCRED, or an OS query failure): fail closed.
+            logger.error(
+                "orb_single_instance_failed",
+                reason="ownership_unverifiable",
+            )
+            _flush_and_exit(1)
+            return 1  # unreachable: flush_and_exit never returns
+        if owner != os.getpid():
+            _yield_to_winner(check, name, start, "ownership_lost_at_startup")
+            return 1  # unreachable: _yield_to_winner exits the process
+        with contextlib.suppress(Exception):
+            check.disconnectFromServer()
 
         # (b) Re-bind so the accept notifier is created under a live
-        # dispatcher. Ownership was proven positive in (a) (POSIX) or is
-        # pipe-safe by construction (Windows) — and atomic under the lock.
+        # dispatcher. Ownership was proven positive in (a) — and atomic
+        # under the lock (flock on POSIX, named mutex on Windows).
+        # Round 10: accept whatever is still queued on the pre-rebind
+        # listener first — close() drops the kernel backlog, which would
+        # otherwise kill a racing secondary's in-flight connection.
+        # Accepted connections land in Qt's pending list (independent
+        # sockets: close() spares them) and are served by the
+        # _ServerWiring init drain below. Bounded: a startup window
+        # queues only a handful.
+        for _ in range(16):
+            raw = server.waitForNewConnection(0)
+            if not (raw[0] if isinstance(raw, tuple) else raw):
+                break
         server.close()
         if not server.listen(name):
             error = server.serverError()

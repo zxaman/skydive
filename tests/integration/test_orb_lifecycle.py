@@ -69,6 +69,31 @@ def _spawn_orb() -> subprocess.Popen[str]:
     )
 
 
+def _direct_interpreter(
+    cmd: list[str], env: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
+    """Launch the real interpreter on Windows venvs (CPython pattern).
+
+    On Windows, ``sys.executable`` inside a venv is CPython's
+    venvlauncher redirector: it spawns the base interpreter as a child
+    and waits, so ``Popen.pid`` is the redirector's PID while
+    ``os.getpid()`` in the child is the real interpreter's — any test
+    comparing the two fails deterministically (observed on Windows 11:
+    concurrent-startup race, logged 10624 vs Popen 2124). CPython
+    itself bypasses the redirector the same way in
+    ``Lib/multiprocessing/popen_spawn_win32.py``: run
+    ``sys._base_executable`` with ``__PYVENV_LAUNCHER__`` set to the
+    venv interpreter so the child keeps its venv identity. Off Windows
+    (or outside a venv) the command and env are returned unchanged.
+    """
+    if sys.platform != "win32":
+        return cmd, env
+    base = getattr(sys, "_base_executable", None)
+    if not base or base == sys.executable:
+        return cmd, env
+    return [base, *cmd[1:]], {**env, "__PYVENV_LAUNCHER__": sys.executable}
+
+
 def test_single_instance_end_to_end() -> None:
     primary = _spawn_orb()
     try:
@@ -303,8 +328,13 @@ def test_concurrent_startup_race_yields_single_primary() -> None:
         env = os.environ.copy()
         env["PC_AGENT_ORB_SOCKET"] = name
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        # Real interpreter (not the Windows venv redirector) so that
+        # Popen.pid below IS the pid logged by orb_app_started.
+        cmd, env = _direct_interpreter(
+            [sys.executable, "-m", "pc_agent", "--orb"], env
+        )
         return subprocess.Popen(
-            [sys.executable, "-m", "pc_agent", "--orb"],
+            cmd,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -347,7 +377,15 @@ def test_concurrent_startup_race_yields_single_primary() -> None:
             assert ("orb_signal_sent" in err) or ("orb_app_quit" in err), err[-800:]
         else:
             assert rc == 1, f"unexpected loser exit code {rc}: {err[-800:]}"
-            assert "orb_single_instance_failed" in err, err[-800:]
+            # rc 1 has two machine-readable outcomes: the election
+            # itself failed (orb_single_instance_failed), or the
+            # election correctly yielded to the winner but show_orb
+            # delivery failed (orb_signal_failed, reason
+            # signal_send_failed:*). Both are safe structured exits;
+            # a crash would log neither.
+            assert ("orb_single_instance_failed" in err) or (
+                "orb_signal_failed" in err
+            ), err[-800:]
 
         # The winner's endpoint remains usable.
         client = QLocalSocket()
@@ -366,6 +404,35 @@ def test_concurrent_startup_race_yields_single_primary() -> None:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+
+
+def test_spawned_interpreter_pid_matches_popen_pid() -> None:
+    """Popen.pid must be the interpreter that reports os.getpid().
+
+    Deterministic regression for the Windows venv-redirector bug that
+    broke the concurrent-startup race's identity assertion on
+    Windows 11 (round 8): raw ``sys.executable`` there spawns
+    venvlauncher.exe, which relaunches the base interpreter as a
+    child, so Popen.pid (redirector) never equals the child's
+    os.getpid(). Spawning through ``_direct_interpreter`` runs the
+    real interpreter directly, so the two PIDs must match on every
+    platform. No race involved: this fails 100% if the bypass is
+    reverted on a Windows venv.
+    """
+    env = os.environ.copy()
+    cmd, env = _direct_interpreter(
+        [sys.executable, "-c", "import os; print(os.getpid())"], env
+    )
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err
+    reported = out.strip()
+    assert reported == str(proc.pid), (
+        f"Popen.pid {proc.pid} != interpreter pid {reported!r} "
+        "(venv redirector not bypassed)"
+    )
 
 
 @pytest.mark.skipif(

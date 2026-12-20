@@ -69,6 +69,57 @@ reproducers, not documentation claims).
 7. **`QSocketNotifier` warning:** pre-app socket operations print the
    dispatcher warning above. Not globally suppressed (S2 constraint);
    recorded here as an investigation item (see Windows-pending list).
+8. **Windows `listen()` is NOT name-exclusive** (round 6, Qt source):
+   `qlocalserver_win.cpp` creates each listener with
+   `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED`,
+   `PIPE_REJECT_REMOTE_CLIENTS`, `PIPE_UNLIMITED_INSTANCES` and **no
+   `FILE_FLAG_FIRST_PIPE_INSTANCE`**; Qt's own `listen()` docs state
+   "On Windows, two local servers can listen to the same pipe at the
+   same time, but each incoming connection will go to any one of
+   them." The endpoint path therefore cannot prove ownership, and
+   `listen()` never fails with `AddressInUseError` there.
+9. **Windows pipe I/O is synchronous and unbuffered** (round 6, Qt
+   source): `BUFSIZE 0` — a write only completes when the reader
+   consumes it; `connectToServer` is a synchronous `CreateFile` loop
+   (`ERROR_PIPE_BUSY` → `WaitNamedPipe(5000)` → up to 5 s blocking
+   probe); error map: `FILE_NOT_FOUND`→`ServerNotFoundError` (STALE),
+   busy-wait timeout (`ERROR_SEM_TIMEOUT`/`ERROR_NO_DATA`)→
+   `ConnectionError` (probe INCONCLUSIVE), other/`PIPE_BUSY`→
+   `UnknownSocketError`.
+10. **`QLocalServer::close()` spares accepted connections; Windows
+    `removeServer()` is a no-op** (round 6, Qt source): `close()` only
+    `qDeleteAll(pendingConnections)` + `closeServer()` — "Existing
+    connections are not affected" — and on Windows `removeServer()`
+    "does nothing". An accepted connection handle kept alive past
+    teardown therefore keeps the pipe object (and its name) alive, so
+    the next process's probe hits `ERROR_PIPE_BUSY`.
+11. **Windows peer-PID proof:** `GetNamedPipeServerProcessId`
+    (kernel32, Vista+) on the client-side pipe handle is the
+    `SO_PEERCRED` analogue — after `connectToServer` succeeds it
+    returns the PID of the process owning the pipe instance we
+    connected to; unavailable/failed → `None` → fail closed.
+12. **PySide6 `waitForNewConnection()` holds the GIL for the entire
+    blocking wait** (round 6 measurement: a probe thread, a
+    `time.sleep(0.2)` and a second `Thread.start()` all froze for the
+    wait's full duration). The child in a test must therefore be an
+    already-running *process* before a reader thread enters the wait;
+    this is a test-infrastructure constraint, not a runtime one.
+13. **Windows namespaces (round 7, verified):** named pipes live in
+    the single machine-wide NPFS namespace `\\.\pipe\<name>` — outside
+    the BaseNamedObjects Global/Local scheme entirely — and are
+    visible from every session (Qt builds exactly this path:
+    `qlocalserver_win.cpp`, `pipePath = "\\\\.\\pipe\\"`). Mutexes
+    created with `Global\` land in `\BaseNamedObjects` and are visible
+    from every session; `Local\` (or a bare name) lands in the
+    caller's session directory (`\Sessions\<n>\BaseNamedObjects`) —
+    "a per-session mutex does not stop" a competitor in another
+    session. `SeCreateGlobalPrivilege` is required **only** for
+    file-mapping objects (and symbolic links) in the global namespace,
+    **not** for mutexes: any interactive user can create a `Global\`
+    mutex (Microsoft, "Kernel object namespaces"). A mutex's default
+    DACL is taken from the creator's token: the same user in another
+    session can always open the same Global object; a *different* user
+    may receive `ERROR_ACCESS_DENIED`.
 
 ## Decisions
 
@@ -297,6 +348,116 @@ reproducers, not documentation claims).
     `..._odirectory_flag` — deleting either flag from `os` →
     `missing_required_open_flags` (never a silent `0`).
 
+### Round 6 — Windows implementation (S2 Windows test-failure fix)
+
+Driven by the 8 failures of the suite run on real Windows 11
+(Python 3.13.11, PySide6 6.12.1); each decision maps to facts 8–12.
+
+- **W1 — `endpoint_lock` on Windows = named mutex.** `CreateMutexW` +
+  `WaitForSingleObject(INFINITE)` on
+  `Global\pc-agent-orb-lock-<sha256(name)[:16]>` (session-local
+  fallback), the same digest identity as the POSIX lock file; the name
+  derives from the endpoint name only — never from `TMPDIR`/`TEMP`/
+  `TMP`/`$HOME`/`$XDG_*` (the POSIX lock directory comes from the
+  passwd DB for the same reason). `WAIT_ABANDONED` counts as acquired
+  (previous owner died — crash-safe, no stale locks); any kernel32
+  failure raises `endpoint_lock_unavailable:*` (fail closed, same
+  discipline as the POSIX chain). The POSIX flock chain is untouched.
+- **W2 — teardown releases accepted-connection handles *before*
+  `server.close()`** (`_ServerWiring.close_all_connections()`): fact 10
+  means `close()` alone leaves our own accepted handles open, which
+  keeps the pipe alive after teardown and makes the next run's probe
+  hit `ERROR_PIPE_BUSY` (the `test_primary_run_is_repeatable_in_process`
+  second-run failure).
+- **W3 — ownership proof (step (a)) runs on every platform.** The old
+  `if sys.platform != "win32"` guard is gone: `_run_primary` now
+  connects and reads the server PID via
+  `single_instance.endpoint_peer_pid()` (`SO_PEERCRED` on Linux,
+  `GetNamedPipeServerProcessId` on Windows). Unverifiable → fail closed
+  (`ownership_unverifiable`, no close, no unlink); someone else → yield
+  to the winner. This is what makes failures 3/4 (fail-closed absent)
+  reachable on Windows and closes fact 8's "endpoint path proves
+  nothing" gap.
+- **W4 — tolerant logging handlers.** `logging.shutdown()` (atexit)
+  flushes handlers *outside* `emit`'s try/except; a stream closed by
+  pytest/session-teardown ordering escaped as
+  `ValueError: I/O operation on closed file` (failure 8).
+  `_SafeFileHandler`/`_SafeStreamHandler` guard `emit`/`flush`/
+  `close`/`handleError`, and `setup_logging`'s handler-replace loop
+  closes old handlers under `contextlib.suppress`. A logging backend
+  must never crash the app — production hardening, not test weakening.
+- **W5 — 5-second synchronous probe documented** (fact 9): on Windows
+  a probe against a live-but-unreading endpoint can block up to
+  `WaitNamedPipe(5000)`; a busy-timeout maps to
+  `ConnectionError` → probe INCONCLUSIVE → election fails closed.
+  Correct-by-design (fail closed) but a real latency bound to keep in
+  mind for later rounds.
+- **W6 — Windows-only one signal retry** in `_complete_secondary`: a
+  fast-path connection made to the winner's *pre-rebind* listener is
+  broken by the winner's step-(b) `close()`, and a 0-buffer write
+  cannot complete before the winner's loop starts reading — so a failed
+  first send does one bounded retry (fresh probe + resend, one
+  attempt) on Windows. Success-path timing and POSIX behavior are
+  unchanged; `show_orb` is idempotent so a late-completing first frame
+  is harmless.
+- **Tests (round 6):** POSIX-only suites marked
+  `skipif(sys.platform == "win32")` with reasons pointing at their
+  Windows counterparts (lock-directory trust chain, Guard-R, POSIX
+  listen-failure, lock-path env) — no assertions weakened; Windows
+  counterparts added (non-in-use listen failure → fail closed with
+  zero removals, mutex exclusivity across threads, mutex creates no
+  files, `_mutex_name` env-independence runs on both platforms);
+  `test_elect_windows_in_use_race_signals_live_winner` redesigned
+  around a *real* winner process + forced-stale probe calls 1–2 so the
+  Windows branch's own re-probe (call 3) is the discovery point;
+  the secondary-signal test now accepts+reads concurrently (spawn the
+  child first — fact 12) and tolerates the W6 retry's second
+  connection; endpoint-teardown assertions branch per platform
+  (file presence on POSIX, probe STALE on Windows).
+
+### Round 7 — Windows mutex namespace (fail-closed, Global-only)
+
+- **Problem:** round 6's `_windows_mutex_acquire` fell back to a
+  session-local mutex name when `CreateMutexW(Global\...)` failed.
+  Per fact 13 the endpoint (`\\.\pipe\<name>`) is **machine-wide**
+  while a session-local mutex is **per-session** — so a process that
+  took the fallback would acquire a *different* lock object than a
+  competitor in another session while both raced for the *same*
+  endpoint: mutual exclusion silently broken (fail-open). Global
+  creation can genuinely fail (default-DACL denial from a foreign
+  creator/squatter, transient handle exhaustion, the pre-first-logon
+  edge), so the fallback could not be shown to be unreachable.
+- **Decision:** **remove the session-local fallback — fail closed.**
+  Exactly one `CreateMutexW` attempt, always on the
+  `Global\pc-agent-orb-lock-<digest>` identity; any failure raises
+  `endpoint_lock_unavailable:CreateMutex:<err>` *before* the lock
+  yields, so callers never reach `listen()`/bind. Guarantee (Q2): any
+  two processes that can reach the same endpoint name resolve to the
+  **same** Global mutex object (the kernel keeps one object per name
+  in a namespace), and a process that cannot create/open that object
+  fails closed instead of diverging. Availability trade-off accepted:
+  an uncreatable Global mutex stops the endpoint from binding — the
+  same fail-closed discipline the POSIX chain already applies
+  (`missing_required_open_flags`, directory trust chain).
+- **Mechanics:** kernel32 access moved behind the
+  `_windows_mutex_api()` seam (returns `(k32, ctypes)`; own
+  `endpoint_lock_unavailable:not_windows` guard off Windows), and the
+  Windows branch of `endpoint_lock` was split into
+  `_endpoint_lock_windows()` so POSIX CI can exercise the real
+  contextmanager without touching `sys.platform`. `_mutex_name` lost
+  its `global_` parameter — the Global identity is not optional.
+- **Tests (round 7, all on Linux via the seam):**
+  `test_windows_mutex_global_failure_fails_closed_no_local_fallback`
+  (simulated `ERROR_ACCESS_DENIED` → `endpoint_lock_unavailable`,
+  exactly one `CreateMutexW`, Global name only, never waits);
+  `test_windows_lock_global_failure_never_binds` (the contextmanager
+  raises before yielding → the bind body never runs, server never
+  listens); `test_windows_mutex_acquire_uses_global_identity_only`
+  (success path: single Global attempt, INFINITE wait, release/close).
+  Mutation-verified: re-inserting the fallback fails the first two
+  tests (they detect the second attempt). POSIX locking and all
+  round-6 protections untouched.
+
 ## Consequences
 
 - Primary lifecycle: `QApplication` (created only in the primary) →
@@ -338,9 +499,21 @@ reproducers, not documentation claims).
   been destroyed` warning (emitted by pre-app socket operations, fact 7)
   remains an open investigation item for a later Windows run; no global
   Qt-warning suppression was added (explicitly rejected in S2 scope).
-- `endpoint_lock` is a documented **no-op** on Windows; runtime
-  validation of the surrounding race handling there has not been
-  performed (Linux sandbox verification only).
+- Round 6/7 implemented the Windows side (W1–W7 above) **but the
+  suite has not yet been executed on Windows** — everything is
+  verified against Linux gates (pytest/ruff/mypy), the round-7
+  `_windows_mutex_api` seam, and Qt 6.12.1 / Microsoft documentation
+  citations; the Windows run (and macOS, `LOCAL_PEERCRED`) remains
+  outstanding, as do `SIGBREAK` delivery and SID naming checks. The
+  round-7 Global-only mutex therefore still needs one real-Windows
+  confirmation that `CreateMutexW(Global\...)` succeeds for the
+  interactive single-user case (expected: fact 13 — no privilege
+  required) and that a forced failure surfaces as
+  `endpoint_lock_unavailable:*`.
+- On Windows the endpoint path is a pipe name (no path-unlink hazard),
+  yet ownership still requires positive proof: fact 8 means the path
+  alone proves nothing, so W3's `GetNamedPipeServerProcessId` check and
+  W1's named mutex are load-bearing, not belt-and-braces.
 
 ## Rejected alternatives
 
