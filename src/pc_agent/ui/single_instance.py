@@ -204,6 +204,12 @@ def _is_windows() -> bool:
 
 def _passwd_home() -> str:
     """Home directory from the passwd DB (never ``$HOME``/``$XDG_*``)."""
+    if sys.platform == "win32":
+        # POSIX-only path (round 9): on Windows `endpoint_lock` takes the
+        # Global-mutex branch before any lock-file work, so this is
+        # unreachable there — fail closed if a platform mix-up ever
+        # reaches it, and keep `pwd`/`os.getuid` out of win32 typing.
+        raise RuntimeError("endpoint_lock_unavailable:not_posix")
     import pwd
 
     try:
@@ -233,6 +239,11 @@ def _require_open_flags() -> tuple[int, int]:
 
 def _validate_dir_fd(fd: int) -> None:
     """Validate an opened directory fd via ``fstat`` (fail closed)."""
+    if sys.platform == "win32":
+        # POSIX-only path (round 9): unreachable on Windows (the
+        # `endpoint_lock` Global-mutex branch returns first) — fail
+        # closed if ever reached, and keep `os.getuid` out of win32 typing.
+        raise RuntimeError("endpoint_lock_unavailable:not_posix")
     info = os.fstat(fd)
     if not stat.S_ISDIR(info.st_mode):
         raise RuntimeError("endpoint_lock_unavailable:not_a_directory")
@@ -370,6 +381,11 @@ def _open_lock_file(name: str, dir_fd: int) -> int:
       ``ELOOP`` on a symlink) raises -> the caller never binds without
       mutual exclusion (fail closed). The file is never unlinked here.
     """
+    if sys.platform == "win32":
+        # POSIX-only path (round 9): unreachable on Windows (the
+        # `endpoint_lock` Global-mutex branch returns first) — fail
+        # closed if ever reached, and keep `os.getuid` out of win32 typing.
+        raise RuntimeError("endpoint_lock_unavailable:not_posix")
     nofollow, _ = _require_open_flags()
     try:
         return os.open(

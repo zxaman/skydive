@@ -852,6 +852,26 @@ def test_endpoint_lock_fails_closed_without_odirectory_flag(
         pass  # unreachable: flags check runs before any open
 
 
+def test_posix_lock_paths_fail_closed_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX lock-file helpers must fail closed if ever reached on Windows.
+
+    Round 9: these ``sys.platform == "win32"`` guards also keep ``pwd``
+    and ``os.getuid`` out of ``mypy --platform win32``; the raise must
+    stay fail-closed — never fall through to POSIX APIs that do not
+    exist on Windows. On Windows the helpers are unreachable anyway
+    (``endpoint_lock`` takes the Global-mutex branch first).
+    """
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(RuntimeError, match="endpoint_lock_unavailable:not_posix"):
+        single_instance._passwd_home()
+    with pytest.raises(RuntimeError, match="endpoint_lock_unavailable:not_posix"):
+        single_instance._validate_dir_fd(0)
+    with pytest.raises(RuntimeError, match="endpoint_lock_unavailable:not_posix"):
+        single_instance._open_lock_file("pc-agent-orb-guard-test", 0)
+
+
 def test_mutex_name_is_environment_independent() -> None:
     """The Windows named-mutex identity must not depend on TMPDIR/TEMP/TMP.
 
