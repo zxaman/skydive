@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -925,3 +926,116 @@ def test_windows_endpoint_lock_creates_no_files(tmp_path: Path) -> None:
     assert not (during - before), (during - before)
     home = Path.home()
     assert not any(home.glob("pc-agent-orb-lock-*")), list(home.glob("pc-agent-orb-*"))
+
+
+class _FakeWinMutexApi:
+    """Stand-in for the ``(k32, ctypes)`` pair from ``_windows_mutex_api``.
+
+    Round 7 test seam: simulates ``CreateMutexW`` outcomes so POSIX CI
+    can verify the fail-closed, no-fallback contract of the Windows
+    endpoint lock without a Windows runtime.
+    """
+
+    def __init__(self, create_result: object, last_error: int = 0) -> None:
+        self.create_calls: list[str] = []
+        self.wait_calls: list[tuple[int, int]] = []
+        self.release_calls: list[int] = []
+        self.close_calls: list[int] = []
+        self._create_result = create_result
+        self._last_error = last_error
+        self.k32 = self
+        self.ctypes = SimpleNamespace(get_last_error=lambda: self._last_error)
+
+    def CreateMutexW(
+        self, _attr: object, _initially_owned: object, name: str
+    ) -> object:
+        self.create_calls.append(name)
+        return self._create_result
+
+    def WaitForSingleObject(self, handle: int, timeout: int) -> int:
+        self.wait_calls.append((handle, timeout))
+        return 0  # WAIT_OBJECT_0
+
+    def ReleaseMutex(self, handle: int) -> int:
+        self.release_calls.append(handle)
+        return 1
+
+    def CloseHandle(self, handle: int) -> int:
+        self.close_calls.append(handle)
+        return 1
+
+
+def _patch_mutex_api(
+    monkeypatch: pytest.MonkeyPatch, fake: _FakeWinMutexApi
+) -> None:
+    monkeypatch.setattr(
+        single_instance, "_windows_mutex_api", lambda: (fake.k32, fake.ctypes)
+    )
+
+
+def test_windows_mutex_global_failure_fails_closed_no_local_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed Global CreateMutexW must fail closed — never fall back.
+
+    Round 7: the endpoint (``\\\\.\\pipe\\<name>``) lives in the
+    machine-wide NPFS namespace, visible from every session, while a
+    session-local mutex is a *different object per session* — a
+    fallback would let two sessions hold different locks while
+    competing for the same endpoint (fail-open). Simulate
+    ERROR_ACCESS_DENIED (5) on the Global name and assert:
+    ``endpoint_lock_unavailable`` raised, exactly ONE CreateMutexW
+    attempt, and that attempt used the Global identity.
+    """
+    fake = _FakeWinMutexApi(create_result=None, last_error=5)
+    _patch_mutex_api(monkeypatch, fake)
+    name = f"pc-agent-orb-t-mutfail-{os.getpid()}"
+    with pytest.raises(RuntimeError, match="endpoint_lock_unavailable:CreateMutex:5"):
+        single_instance._windows_mutex_acquire(name, 0xFFFFFFFF)
+    # Exactly one attempt — the Global identity — no session-local retry.
+    assert fake.create_calls == [single_instance._mutex_name(name)]
+    assert fake.create_calls[0].startswith("Global\\")
+    assert fake.wait_calls == []  # never got as far as waiting
+
+
+def test_windows_lock_global_failure_never_binds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the Global mutex cannot be created, no endpoint bind happens.
+
+    ``endpoint_lock`` must raise *before* yielding, so the body (the
+    ``listen()``/bind step in ``_run_primary``/elect/teardown) never
+    executes — the application fails closed instead of binding an
+    endpoint it cannot protect.
+    """
+    fake = _FakeWinMutexApi(create_result=None, last_error=5)
+    _patch_mutex_api(monkeypatch, fake)
+    name = f"pc-agent-orb-t-nobind-{os.getpid()}"
+    server = QLocalServer()
+    body = {"ran": False}
+    with (
+        pytest.raises(RuntimeError, match="endpoint_lock_unavailable"),
+        single_instance._endpoint_lock_windows(name),
+    ):
+        body["ran"] = True
+        assert server.listen(name)  # unreachable on the fail-closed path
+    assert body["ran"] is False
+    assert not server.isListening()
+    assert fake.create_calls == [single_instance._mutex_name(name)]
+
+
+def test_windows_mutex_acquire_uses_global_identity_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Success path: one Global CreateMutexW, INFINITE wait, clean release."""
+    fake = _FakeWinMutexApi(create_result=0xABCD)
+    _patch_mutex_api(monkeypatch, fake)
+    name = f"pc-agent-orb-t-mutexid-{os.getpid()}"
+    handle = single_instance._windows_mutex_acquire(name, 0xFFFFFFFF)
+    assert handle == 0xABCD
+    assert fake.create_calls == [single_instance._mutex_name(name)]
+    assert fake.create_calls[0].startswith("Global\\")
+    assert fake.wait_calls == [(0xABCD, 0xFFFFFFFF)]
+    single_instance._windows_mutex_release(handle)
+    assert fake.release_calls == [0xABCD]
+    assert fake.close_calls == [0xABCD]

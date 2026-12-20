@@ -41,7 +41,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import structlog
 from PySide6.QtCore import QCoreApplication
@@ -397,8 +397,8 @@ def _open_lock_file(name: str, dir_fd: int) -> int:
     return fd
 
 
-def _mutex_name(name: str, *, global_: bool = True) -> str:
-    """Kernel-object name for the Windows endpoint lock (round 6).
+def _mutex_name(name: str) -> str:
+    """Kernel-object name for the Windows endpoint lock (round 6/7).
 
     ``Global\\pc-agent-orb-lock-<sha256(name)[:16]>`` — the same digest
     identity as the POSIX lock file (``_lock_file_name``), so every
@@ -407,21 +407,22 @@ def _mutex_name(name: str, *, global_: bool = True) -> str:
     never from ``TMPDIR``/``TEMP``/``TMP``/``$HOME``/``$XDG_*`` — so it
     is environment-independent (Qt's pipe location follows no temp env
     either: pipe names are explicit, not path-derived).
+
+    **Always** ``Global\\`` (round 7): Qt's endpoint is
+    ``\\.\pipe\\<name>``, a single machine-wide NPFS namespace visible
+    from every session, so the lock must be machine-wide too. A
+    session-local name would put competing sessions on *different*
+    mutex objects while they race for the *same* endpoint.
     """
-    base = _lock_file_name(name)
-    return f"Global\\{base}" if global_ else base
+    return f"Global\\{_lock_file_name(name)}"
 
 
-def _windows_mutex_acquire(name: str, timeout_ms: int) -> int:
-    """Acquire the named mutex for *name*; fail closed on any error.
+def _windows_mutex_api() -> tuple[Any, Any]:
+    """Configured ``kernel32`` bindings for the endpoint mutex (win32).
 
-    ``CreateMutexW`` + ``WaitForSingleObject`` give flock-equivalent
-    semantics: kernel-atomic exclusion, ownership released automatically
-    when the owning thread exits or the handle closes (crash-safe, no
-    stale locks). ``WAIT_ABANDONED`` (previous owner died holding it)
-    counts as acquired. ``Global\\`` first (cross-session, matching the
-    global named-pipe namespace); falls back to the session-local name
-    if the global object cannot be created.
+    Fail closed with ``endpoint_lock_unavailable:not_windows`` off
+    Windows. Single seam so POSIX CI can simulate ``CreateMutexW``
+    failures (round 7) without touching ``sys.platform``.
     """
     if sys.platform != "win32":
         raise RuntimeError("endpoint_lock_unavailable:not_windows")
@@ -433,12 +434,35 @@ def _windows_mutex_acquire(name: str, timeout_ms: int) -> int:
     k32.CreateMutexW.restype = wintypes.HANDLE
     k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+    k32.ReleaseMutex.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = (wintypes.HANDLE,)
     k32.CloseHandle.restype = wintypes.BOOL
+    return k32, ctypes
 
+
+def _windows_mutex_acquire(name: str, timeout_ms: int) -> int:
+    """Acquire the named mutex for *name*; fail closed on any error.
+
+    ``CreateMutexW`` + ``WaitForSingleObject`` give flock-equivalent
+    semantics: kernel-atomic exclusion, ownership released automatically
+    when the owning thread exits or the handle closes (crash-safe, no
+    stale locks). ``WAIT_ABANDONED`` (previous owner died holding it)
+    counts as acquired.
+
+    Round 7: **exactly one** ``CreateMutexW`` attempt, always on the
+    ``Global\\`` name — **no session-local fallback**. The endpoint
+    (``\\.\pipe\\<name>``) is machine-wide across sessions while a
+    session-local mutex is not, so falling back would let two sessions
+    hold different locks while competing for the same endpoint
+    (fail-open). If the Global object cannot be created/opened (DACL
+    denial, name squatting, resource failure), raise
+    ``endpoint_lock_unavailable:*`` and never yield the lock — callers
+    then never bind the endpoint (same fail-closed discipline as the
+    POSIX chain).
+    """
+    k32, ctypes = _windows_mutex_api()
     handle = k32.CreateMutexW(None, False, _mutex_name(name))
-    if not handle:
-        handle = k32.CreateMutexW(None, False, _mutex_name(name, global_=False))
     if not handle:
         raise RuntimeError(
             f"endpoint_lock_unavailable:CreateMutex:{ctypes.get_last_error()}"
@@ -457,20 +481,28 @@ def _windows_mutex_acquire(name: str, timeout_ms: int) -> int:
 def _windows_mutex_release(handle: int) -> None:
     """Release and close the mutex handle (best-effort; close alone
     also drops ownership, so cleanup cannot leak the lock)."""
-    if sys.platform != "win32":
-        raise RuntimeError("endpoint_lock_unavailable:not_windows")
-    import ctypes
-    from ctypes import wintypes
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
-    k32.ReleaseMutex.restype = wintypes.BOOL
-    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    k32.CloseHandle.restype = wintypes.BOOL
+    k32, _ctypes = _windows_mutex_api()
     with contextlib.suppress(Exception):
         k32.ReleaseMutex(handle)
     with contextlib.suppress(Exception):
         k32.CloseHandle(handle)
+
+
+@contextmanager
+def _endpoint_lock_windows(name: str) -> Iterator[None]:
+    """Windows branch of :func:`endpoint_lock` (round 7).
+
+    Split out so POSIX CI can exercise the fail-closed path through the
+    real contextmanager (with :func:`_windows_mutex_api` patched)
+    without touching ``sys.platform``. Any acquisition failure raises
+    ``endpoint_lock_unavailable:*`` *before* the body runs, so callers
+    never reach ``listen()``/bind.
+    """
+    handle = _windows_mutex_acquire(name, 0xFFFFFFFF)  # INFINITE
+    try:
+        yield
+    finally:
+        _windows_mutex_release(handle)
 
 
 @contextmanager
@@ -505,9 +537,13 @@ def endpoint_lock(name: str) -> Iterator[None]:
     bind and the confirm step was nondeterministic. The mutex restores
     the same serialization the flock provides on POSIX; ownership is
     released on process exit/crash (``WAIT_ABANDONED`` is treated as
-    acquired). The mechanism follows the real platform
-    (``sys.platform``), not the ``_is_windows()`` policy seam, so
-    Windows-policy unit tests can still run on POSIX CI.
+    acquired). Round 7: the mutex name is **always** ``Global\\`` with
+    no session-local fallback — the endpoint lives in the machine-wide
+    ``\\.\pipe\`` namespace, so any Global-creation failure fails
+    closed (``endpoint_lock_unavailable:*``) instead of silently
+    splitting the lock domain per session. The mechanism follows the
+    real platform (``sys.platform``), not the ``_is_windows()`` policy
+    seam, so Windows-policy unit tests can still run on POSIX CI.
 
     Reentrancy: POSIX flock self-deadlocks on re-acquisition (per open
     file description); the Windows mutex is thread-recursive but is held
@@ -516,11 +552,8 @@ def endpoint_lock(name: str) -> Iterator[None]:
     OR teardown).
     """
     if sys.platform == "win32":
-        handle = _windows_mutex_acquire(name, 0xFFFFFFFF)  # INFINITE
-        try:
+        with _endpoint_lock_windows(name):
             yield
-        finally:
-            _windows_mutex_release(handle)
         return
     filename = _lock_file_name(name)
     dir_fd = _lock_directory()
