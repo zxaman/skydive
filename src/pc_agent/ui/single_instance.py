@@ -719,7 +719,9 @@ def _confirm_ownership(
     re-bind between our probe and our bind (or right after it). A
     self-connection tells us who actually answers at *name*:
 
-    - ``("owned", None)``: our server accepted the self-connection.
+    - ``("owned", None)``: a connection reached our server (the
+      self-connection in the uncontended case); accepted connections
+      are left pending for the wiring to serve, never popped here.
     - ``("lost", socket)``: connected, but not to us — the returned
       socket is attached to the winner (ready for the secondary signal).
     - ``("anomaly", None)``: could not connect right after our own bind
@@ -736,9 +738,15 @@ def _confirm_ownership(
     # PySide6 returns (connected, timedOut)
     accepted = raw[0] if isinstance(raw, tuple) else raw
     if accepted:
-        conn = server.nextPendingConnection()
-        if conn is not None:
-            conn.disconnectFromServer()
+        # Round 10: do NOT pop or disconnect the accepted connection.
+        # The first pending connection may belong to a racing secondary
+        # carrying its show_orb signal — the old nextPendingConnection()
+        # + disconnect killed it silently (the intermittent-flake root
+        # cause), and an accept that fires before _ServerWiring exists
+        # has no newConnection slot yet. Leave everything in Qt's
+        # pending list: _ServerWiring's init drain serves it, and
+        # Qt-accepted connections survive the step-(b) rebind
+        # (close() only drops the listener's unaccepted backlog).
         client.disconnectFromServer()
         return "owned", None
     logger.warning("orb_ownership_lost_at_startup", socket=name)
@@ -780,9 +788,23 @@ def _send_show_orb(sock: QLocalSocket) -> tuple[bool, float, str | None]:
     start = time.perf_counter()
     sock.write(encode_frame(CMD_SHOW_ORB))
     sock.flush()
-    sock.waitForBytesWritten(SEND_TIMEOUT_MS)
-    sent = sock.bytesToWrite() == 0
-    error = None if sent else sock.errorString()
+    if sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
+        sock.waitForBytesWritten(SEND_TIMEOUT_MS)
+    # Round 10: bytesToWrite()==0 alone also holds for a socket whose
+    # peer is already gone (a failed/discarded write queues nothing),
+    # which falsely reported success after the primary's startup rebind
+    # dropped the connection — and it suppressed the retry that would
+    # have healed it. Require a live connection as well.
+    sent = (
+        sock.bytesToWrite() == 0
+        and sock.state() == QLocalSocket.LocalSocketState.ConnectedState
+    )
+    if sent:
+        error = None
+    elif sock.state() != QLocalSocket.LocalSocketState.ConnectedState:
+        error = "disconnected"
+    else:
+        error = sock.errorString()
     return sent, (time.perf_counter() - start) * 1000, error
 
 

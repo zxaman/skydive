@@ -67,6 +67,11 @@ class _ServerWiring:
         # Note: PySide6 6.12 QLocalServer exposes no error signal; listen
         # errors surface via serverError() in elect() (ADR-006).
         server.newConnection.connect(self._on_new_connection)
+        # Round 10: connections accepted before this wiring existed
+        # (startup confirm / pre-rebind accepts) already fired
+        # newConnection with no slot connected — drain them now so their
+        # in-flight signal data is read instead of orphaned.
+        self._on_new_connection()
 
     def _on_new_connection(self) -> None:
         while self._server.hasPendingConnections():
@@ -340,6 +345,17 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
         # (b) Re-bind so the accept notifier is created under a live
         # dispatcher. Ownership was proven positive in (a) — and atomic
         # under the lock (flock on POSIX, named mutex on Windows).
+        # Round 10: accept whatever is still queued on the pre-rebind
+        # listener first — close() drops the kernel backlog, which would
+        # otherwise kill a racing secondary's in-flight connection.
+        # Accepted connections land in Qt's pending list (independent
+        # sockets: close() spares them) and are served by the
+        # _ServerWiring init drain below. Bounded: a startup window
+        # queues only a handful.
+        for _ in range(16):
+            raw = server.waitForNewConnection(0)
+            if not (raw[0] if isinstance(raw, tuple) else raw):
+                break
         server.close()
         if not server.listen(name):
             error = server.serverError()

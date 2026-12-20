@@ -24,6 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QCoreApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 from pc_agent.ui import single_instance
@@ -434,12 +435,19 @@ def test_elect_windows_in_use_race_signals_live_winner(
 
     monkeypatch.setattr(single_instance, "_probe", fake_probe)
     try:
-        # Wait until the real winner is up (live endpoint), without
-        # consuming fake-probe call counts.
+        # Wait until the real winner is FULLY up, without consuming
+        # fake-probe call counts. CONNECTED alone only proves the
+        # initial listen: the primary then runs confirm -> rebind ->
+        # wiring -> exec (ADR-006), and a signal sent into that window
+        # dies with the pre-rebind listener or the pre-wiring accept
+        # (round-10 flake root cause). orb_app_started logs after the
+        # endpoint is stable — the readiness this test's docstring
+        # requires ("event loop consumes the signal").
         deadline = time.monotonic() + 30.0
         while True:
             outcome, _, _ = real_probe(name)
-            if outcome is ProbeOutcome.CONNECTED:
+            started = _find_log_event("orb_app_started") is not None
+            if outcome is ProbeOutcome.CONNECTED and started:
                 break
             assert winner.poll() is None, winner.stderr.read()[-600:]
             assert time.monotonic() < deadline, "winner primary never came up"
@@ -461,23 +469,32 @@ def test_elect_windows_in_use_race_signals_live_winner(
             winner.wait(timeout=5)
 
 
-def _wait_for_log_event(event: str, timeout: float) -> dict[str, object] | None:
-    """Wait for *event* in this test's isolated log file (fresh per test)."""
+def _find_log_event(event: str) -> dict[str, object] | None:
+    """Single scan of this test's isolated log file for *event*."""
     from pc_agent.config import config_file_path
 
     log_file = config_file_path().parent / "logs" / "pc-agent.log"
+    if not log_file.exists():
+        return None
+    for line in log_file.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue  # torn line from a concurrent writer
+        if record.get("event") == event:
+            return record
+    return None
+
+
+def _wait_for_log_event(event: str, timeout: float) -> dict[str, object] | None:
+    """Wait for *event* in this test's isolated log file (fresh per test)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if log_file.exists():
-            for line in log_file.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue  # torn line from a concurrent writer
-                if record.get("event") == event:
-                    return record
+        record = _find_log_event(event)
+        if record is not None:
+            return record
         time.sleep(0.1)
     return None
 
@@ -870,6 +887,86 @@ def test_posix_lock_paths_fail_closed_on_windows(
         single_instance._validate_dir_fd(0)
     with pytest.raises(RuntimeError, match="endpoint_lock_unavailable:not_posix"):
         single_instance._open_lock_file("pc-agent-orb-guard-test", 0)
+
+
+def test_confirm_ownership_preserves_early_connection() -> None:
+    """Confirm must not pop/disconnect a racing secondary's connection.
+
+    Round 10: the old confirm disconnected whatever arrived first — a
+    secondary's in-flight show_orb connection died silently and the
+    signal was lost (the intermittent-flake product cause). The
+    accepted connection must stay pending for ``_ServerWiring`` to
+    serve, with its data intact.
+    """
+    name = f"pc-agent-orb-t-confirmpreserve-{os.getpid()}"
+    server = single_instance._make_server()
+    early = QLocalSocket()
+    try:
+        assert server.listen(name)
+        early.connectToServer(name)
+        assert early.waitForConnected(500), early.errorString()
+        assert early.write(b"x") != -1
+        early.flush()
+        if early.bytesToWrite() > 0:  # small writes often flush inline
+            early.waitForBytesWritten(500)
+        status, thief = single_instance._confirm_ownership(server, name)
+        assert status == "owned"
+        assert thief is None
+        assert early.state() == QLocalSocket.LocalSocketState.ConnectedState
+        assert server.hasPendingConnections()
+        conn = server.nextPendingConnection()
+        assert conn is not None
+        assert conn.waitForReadyRead(500)
+        assert conn.readAll() == b"x"  # data survived the confirm
+    finally:
+        with contextlib.suppress(Exception):
+            early.disconnectFromServer()
+        with contextlib.suppress(Exception):
+            server.close()
+        # Flush async socket events while the C++ objects are still
+        # alive (pytest-qt processes events after locals are gone —
+        # pending events for freed objects would segfault it).
+        app = QCoreApplication.instance()
+        if app is not None:
+            for _ in range(3):
+                app.processEvents()
+
+
+def test_send_show_orb_fails_on_dead_connection() -> None:
+    """A send into a dead connection must not report success (round 10).
+
+    ``bytesToWrite()==0`` also holds when the peer is gone (the write
+    queues nothing), which falsely reported ``signal_ok=True`` after
+    the primary's startup rebind dropped the connection — and it
+    suppressed the retry that would have healed it.
+    """
+    name = f"pc-agent-orb-t-deadsend-{os.getpid()}"
+    server = single_instance._make_server()
+    client = QLocalSocket()
+    try:
+        assert server.listen(name)
+        client.connectToServer(name)
+        assert client.waitForConnected(500), client.errorString()
+        raw = server.waitForNewConnection(500)
+        assert raw[0] if isinstance(raw, tuple) else raw
+        peer = server.nextPendingConnection()
+        assert peer is not None
+        peer.disconnectFromServer()  # peer death, no event loop anywhere
+        sent, _ms, error = single_instance._send_show_orb(client)
+        assert sent is False
+        assert error is not None
+    finally:
+        with contextlib.suppress(Exception):
+            client.disconnectFromServer()
+        with contextlib.suppress(Exception):
+            server.close()
+        # Flush async socket events while the C++ objects are still
+        # alive (pytest-qt processes events after locals are gone —
+        # pending events for freed objects would segfault it).
+        app = QCoreApplication.instance()
+        if app is not None:
+            for _ in range(3):
+                app.processEvents()
 
 
 def test_mutex_name_is_environment_independent() -> None:

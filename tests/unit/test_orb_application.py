@@ -7,6 +7,7 @@ Real event-loop behavior is covered by tests/integration/.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -16,13 +17,20 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtNetwork import QLocalSocket
 
 import pc_agent.ui.single_instance as si_module
 from pc_agent.config import config_file_path
 from pc_agent.logging_setup import setup_logging
 from pc_agent.ui import application
 from pc_agent.ui.application import run_orb_application
-from pc_agent.ui.single_instance import CMD_SHOW_ORB, ElectionResult, Role
+from pc_agent.ui.single_instance import (
+    CMD_SHOW_ORB,
+    ElectionResult,
+    Role,
+    encode_frame,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -143,6 +151,53 @@ def test_handle_frame_rejects_invalid(
     invalid = [r for r in records if r.get("event") == "orb_message_invalid"]
     assert len(invalid) >= 3
     assert not any(r.get("event") == "orb_show_orb_received" for r in records[-3:])
+
+
+def test_server_wiring_serves_connections_accepted_before_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wiring init-drain must serve pre-wiring accepts (round 10).
+
+    A connection accepted before ``_ServerWiring`` exists fires
+    ``newConnection`` with no slot connected; without the init drain
+    its in-flight show_orb frame is never read (the intermittent-flake
+    product cause together with the old confirm's blind disconnect).
+    """
+    name = f"pc-agent-orb-t-wiringdrain-{os.getpid()}"
+    server = si_module._make_server()
+    client = QLocalSocket()
+    try:
+        assert server.listen(name)
+        client.connectToServer(name)
+        assert client.waitForConnected(500), client.errorString()
+        # Accept with NO wiring connected (as during startup confirm).
+        raw = server.waitForNewConnection(500)
+        assert raw[0] if isinstance(raw, tuple) else raw
+        # The frame arrives after the accept, before the wiring exists.
+        assert client.write(encode_frame(CMD_SHOW_ORB)) != -1
+        client.flush()
+        if client.bytesToWrite() > 0:  # small writes often flush inline
+            client.waitForBytesWritten(500)
+        caught: list[bytes] = []
+        monkeypatch.setattr(application, "_handle_frame", caught.append)
+        wiring = application._ServerWiring(server)  # init drain pops + wires
+        assert len(wiring._buffers) == 1
+        conn = next(iter(wiring._buffers))
+        assert conn.waitForReadyRead(500)
+        assert caught == [encode_frame(CMD_SHOW_ORB).rstrip(b"\n")]
+    finally:
+        with contextlib.suppress(Exception):
+            client.disconnectFromServer()
+        with contextlib.suppress(Exception):
+            server.close()
+        # Flush async socket events while the C++ objects are still
+        # alive: pytest-qt runs app.processEvents() in its teardown hook
+        # AFTER this frame's locals are gone — pending events for freed
+        # objects would segfault it.
+        app = QCoreApplication.instance()
+        if app is not None:
+            for _ in range(3):
+                app.processEvents()
 
 
 def test_show_orb_frame_with_allowlisted_cmd_only() -> None:
