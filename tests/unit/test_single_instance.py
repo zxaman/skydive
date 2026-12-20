@@ -10,6 +10,7 @@ in the pytest process).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -17,6 +18,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -107,12 +110,18 @@ def _install_removal_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
-def _inject_in_use(monkeypatch: pytest.MonkeyPatch, failures: int = 1) -> None:
-    """Make the next ``failures`` listen() attempts fail with AddressInUseError.
+def _inject_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+    failures: int = 1,
+    error: object = SocketError.AddressInUseError,
+) -> None:
+    """Make the next ``failures`` listen() attempts fail with *error*.
 
     The in-use branch is only reachable via a TOCTOU race on Qt 6.12 POSIX
     (listen() unlinks otherwise), so it is exercised through this seam
-    while keeping every other operation real.
+    while keeping every other operation real. On Windows, ``listen()`` is
+    not name-exclusive at all, so tests inject the failure explicitly to
+    exercise the branch policies.
     """
     real_factory = single_instance._make_server
     remaining = {"n": failures}
@@ -134,7 +143,7 @@ def _inject_in_use(monkeypatch: pytest.MonkeyPatch, failures: int = 1) -> None:
 
         def serverError(self) -> object:
             if self._forced:
-                return SocketError.AddressInUseError
+                return error
             return self._real.serverError()
 
         def close(self) -> None:
@@ -174,6 +183,13 @@ def test_elect_primary_binds_fresh_endpoint() -> None:
     QLocalServer.removeServer(name)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "POSIX path-based listen failure; Windows counterpart is "
+        "test_windows_not_in_use_listen_failure_fails_closed"
+    ),
+)
 def test_elect_non_in_use_listen_error_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -242,6 +258,13 @@ def test_elect_stale_endpoint_claimed_without_own_removal(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "POSIX Guard-R (inode identity + removeServer recovery; "
+        "Windows policy = windows_stale_recovery_unsupported"
+    ),
+)
 def test_guard_r_recovers_stale_with_single_removal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -262,6 +285,13 @@ def test_guard_r_recovers_stale_with_single_removal(
         path.unlink(missing_ok=True)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "POSIX Guard-R (inode identity + removeServer recovery; "
+        "Windows policy = windows_stale_recovery_unsupported"
+    ),
+)
 def test_guard_r_identity_change_aborts_removal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -293,6 +323,13 @@ def test_guard_r_identity_change_aborts_removal(
         path.unlink(missing_ok=True)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "POSIX Guard-R (inode identity + removeServer recovery; "
+        "Windows policy = windows_stale_recovery_unsupported"
+    ),
+)
 def test_guard_r_reprobe_inconclusive_aborts_removal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -354,37 +391,120 @@ def test_elect_windows_never_removes_in_in_use_branch(
 def test_elect_windows_in_use_race_signals_live_winner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Windows in-use contradiction + live winner on re-probe -> secondary."""
+    """Windows in-use contradiction + live winner on re-probe -> secondary.
+
+    The winner is a REAL primary subprocess whose event loop consumes the
+    signal concurrently — Qt's Windows named pipes use a zero-byte
+    buffer (qlocalserver_win.cpp BUFSIZE 0), so a send only completes
+    when the reader reads; an in-process server with no event loop can
+    never receive it. Probe calls 1 and 2 are forced stale so the
+    Windows branch's own re-probe (call 3) is what must discover the
+    winner — that is the exact branch under test (the previous version's
+    call-2 fast path returned before the injected in-use listen ever
+    ran).
+    """
     removals = _install_removal_spy(monkeypatch)
     monkeypatch.setattr(single_instance, "_is_windows", lambda: True)
     _inject_in_use(monkeypatch, failures=1)
     name = f"pc-agent-orb-t-winrace-{os.getpid()}"
-    server = _listen_existing(name)  # live winner for the re-probe
+
+    env = os.environ.copy()
+    env["PC_AGENT_ORB_SOCKET"] = name
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    winner = subprocess.Popen(
+        [sys.executable, "-m", "pc_agent", "--orb"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
     real_probe = single_instance._probe
     calls = {"n": 0}
 
     def fake_probe(probe_name: str) -> tuple[ProbeOutcome, QLocalSocket | None, str | None]:
         calls["n"] += 1
-        if calls["n"] == 1:
-            return (ProbeOutcome.STALE, None, "ServerNotFoundError")  # raced
-        return real_probe(probe_name)  # re-probe sees the live winner
+        if calls["n"] <= 2:
+            # 1 outside probe, 2 under-lock re-probe: both forced stale so
+            # elect reaches the injected in-use listen and the Windows
+            # branch re-probe (call 3) is the first to see the winner.
+            return (ProbeOutcome.STALE, None, "ServerNotFoundError")
+        return real_probe(probe_name)
 
     monkeypatch.setattr(single_instance, "_probe", fake_probe)
     try:
+        # Wait until the real winner is up (live endpoint), without
+        # consuming fake-probe call counts.
+        deadline = time.monotonic() + 30.0
+        while True:
+            outcome, _, _ = real_probe(name)
+            if outcome is ProbeOutcome.CONNECTED:
+                break
+            assert winner.poll() is None, winner.stderr.read()[-600:]
+            assert time.monotonic() < deadline, "winner primary never came up"
+            time.sleep(0.2)
+
         result = elect(name)
         assert result.role is Role.SECONDARY
-        assert result.signal_ok is True
+        assert result.signal_ok is True, result.reason
         assert removals == []
-        raw = server.waitForNewConnection(5000)
-        accepted = raw[0] if isinstance(raw, tuple) else raw
-        assert accepted
-        conn = server.nextPendingConnection()
-        assert conn.waitForReadyRead(5000)
-        assert conn.readAll().data() == encode_frame(CMD_SHOW_ORB)
-        conn.disconnectFromServer()
+        assert calls["n"] >= 3, "Windows branch re-probe never ran"
+
+        # Real delivery: the winner's event loop logged the receipt.
+        received = _wait_for_log_event("orb_show_orb_received", 10.0)
+        assert received is not None, "winner never received show_orb"
+        assert received.get("cmd") == "show_orb"
     finally:
-        server.close()
-        QLocalServer.removeServer(name)
+        if winner.poll() is None:
+            winner.kill()
+            winner.wait(timeout=5)
+
+
+def _wait_for_log_event(event: str, timeout: float) -> dict[str, object] | None:
+    """Wait for *event* in this test's isolated log file (fresh per test)."""
+    from pc_agent.config import config_file_path
+
+    log_file = config_file_path().parent / "logs" / "pc-agent.log"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if log_file.exists():
+            for line in log_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue  # torn line from a concurrent writer
+                if record.get("event") == event:
+                    return record
+        time.sleep(0.1)
+    return None
+
+
+def test_windows_not_in_use_listen_failure_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-in-use listen failure fails closed with zero removals.
+
+    On Windows ``listen()`` is not name-exclusive, so the
+    ``not_in_use_no_recovery`` branch is unreachable through natural
+    probe-NotFound states; it is exercised through the injected-failure
+    seam (same branch the POSIX test covers via a nonexistent
+    directory), asserting the rule-1/2 policy on both platforms.
+    """
+    removals = _install_removal_spy(monkeypatch)
+    monkeypatch.setattr(single_instance, "_is_windows", lambda: True)
+    _inject_in_use(monkeypatch, failures=1, error=SocketError.SocketAccessError)
+    name = f"pc-agent-orb-t-winaccess-{os.getpid()}"
+    monkeypatch.setattr(
+        single_instance,
+        "_probe",
+        lambda n: (ProbeOutcome.STALE, None, "ServerNotFoundError"),
+    )
+    result = elect(name)
+    assert result.role is Role.FAILED
+    assert result.reason == "not_in_use_no_recovery"
+    assert removals == []
 
 
 # ---------------------------------------------------------------------------
@@ -435,18 +555,62 @@ def test_secondary_signals_live_primary_and_never_creates_qapplication() -> None
     """G4b (live endpoint never removed) + G7 (secondary = QCoreApplication)."""
     name = f"pc-agent-orb-t-second-{os.getpid()}"
     server = _listen_existing(name)
+    child_result: dict[str, object] = {}
+    accepted: dict[str, object] = {"ok": False, "frame": b""}
+
+    def accept_and_read() -> None:
+        # MUST run concurrently with the child's send: Qt's Windows
+        # named pipes use a zero-byte buffer (qlocalserver_win.cpp
+        # BUFSIZE 0), so a write only completes when a reader consumes
+        # it. waitForNewConnection polls the listen fd directly (raw
+        # poll on Unix, the shared event handle on Windows) — no event
+        # loop required. PySide6 holds the GIL for the whole blocking
+        # wait, so the child MUST already be running as its own process
+        # before this thread starts. Multiple connections may arrive
+        # (the Windows signal retry), so read until the frame shows up.
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            raw = server.waitForNewConnection(remaining_ms)  # (connected, timedOut)
+            ok = raw[0] if isinstance(raw, tuple) else raw
+            if not ok:
+                break
+            conn = server.nextPendingConnection()
+            if conn is None:
+                continue
+            if conn.waitForReadyRead(5000):
+                frame = bytes(conn.readAll())
+                if frame == encode_frame(CMD_SHOW_ORB):
+                    accepted["frame"] = frame
+                    accepted["ok"] = True
+                    conn.disconnectFromServer()
+                    return
+            conn.disconnectFromServer()
+
+    child: subprocess.Popen[str] | None = None
+    reader_thread: threading.Thread | None = None
     try:
-        child = subprocess.run(
+        # Spawn the child FIRST: it is an independent process, so it can
+        # boot and connect while the reader thread below holds the GIL
+        # inside waitForNewConnection.
+        child = subprocess.Popen(
             [sys.executable, "-c", _CHILD_ELECT_SCRIPT, name],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=30,
         )
-        assert child.returncode == 0, child.stderr
+        reader_thread = threading.Thread(target=accept_and_read, daemon=True)
+        reader_thread.start()
+        out, err = child.communicate(timeout=40)
+        child_result = {"rc": child.returncode, "stdout": out, "stderr": err}
+        reader_thread.join(timeout=20)
+        assert child_result["rc"] == 0, child_result["stderr"]
         line = next(
-            (ln for ln in child.stdout.splitlines() if ln.startswith("RESULT:")), None
+            (ln for ln in str(child_result["stdout"]).splitlines()
+             if ln.startswith("RESULT:")),
+            None,
         )
-        assert line is not None, child.stdout
+        assert line is not None, child_result["stdout"]
         payload = json.loads(line.removeprefix("RESULT:"))
         assert payload["role"] == "secondary"
         assert payload["signal_ok"] is True
@@ -456,15 +620,13 @@ def test_secondary_signals_live_primary_and_never_creates_qapplication() -> None
         assert payload["is_qapp"] is False
 
         # The parent (live primary) must receive the show_orb frame.
-        raw = server.waitForNewConnection(5000)  # (connected, timedOut)
-        accepted = raw[0] if isinstance(raw, tuple) else raw
-        assert accepted, "primary never accepted a connection"
-        conn = server.nextPendingConnection()
-        assert conn.waitForReadyRead(5000)
-        frame = conn.readAll().data()
-        assert frame == encode_frame(CMD_SHOW_ORB)
-        conn.disconnectFromServer()
+        assert accepted["ok"], "primary never accepted/read the signal"
+        assert accepted["frame"] == encode_frame(CMD_SHOW_ORB)
     finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            with contextlib.suppress(Exception):
+                child.wait(timeout=5)
         server.close()
         QLocalServer.removeServer(name)
 
@@ -474,6 +636,10 @@ def test_secondary_signals_live_primary_and_never_creates_qapplication() -> None
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX lock-directory trust chain (Windows endpoint_lock is a named mutex)",
+)
 def test_lock_path_is_independent_of_temp_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Same endpoint name -> same lock file whatever TMPDIR/TEMP/TMP say.
 
@@ -548,6 +714,10 @@ def _fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX lock-directory trust chain (Windows endpoint_lock is a named mutex)",
+)
 def test_lock_directory_normal_user_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A safe, ordinary user directory setup keeps working end to end."""
     home = _fake_home(tmp_path, monkeypatch)
@@ -579,6 +749,10 @@ def test_lock_directory_normal_user_setup(tmp_path: Path, monkeypatch: pytest.Mo
     assert lock_file.is_file()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX lock-directory trust chain (Windows endpoint_lock is a named mutex)",
+)
 def test_lock_directory_rejects_cache_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -593,6 +767,10 @@ def test_lock_directory_rejects_cache_symlink(
     assert list(evil.iterdir()) == []
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX lock-directory trust chain (Windows endpoint_lock is a named mutex)",
+)
 def test_lock_directory_rejects_unsafe_cache_permissions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -625,6 +803,10 @@ def test_lock_directory_rejects_foreign_cache_owner(
         subprocess.run([sudo, "-n", "chown", f"{uid}:{gid}", str(cache)], check=True)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX lock-directory trust chain (Windows endpoint_lock is a named mutex)",
+)
 def test_lock_directory_rejects_foreign_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -639,6 +821,10 @@ def test_lock_directory_rejects_foreign_home(
         single_instance._lock_directory()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX lock-directory trust chain (Windows endpoint_lock is a named mutex)",
+)
 def test_endpoint_lock_fails_closed_without_nofollow_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     """Missing O_NOFOLLOW must fail closed — never silently substitute 0."""
     monkeypatch.delattr(os, "O_NOFOLLOW")
@@ -649,6 +835,10 @@ def test_endpoint_lock_fails_closed_without_nofollow_flag(monkeypatch: pytest.Mo
         pass  # unreachable: flags check runs before any open
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX lock-directory trust chain (Windows endpoint_lock is a named mutex)",
+)
 def test_endpoint_lock_fails_closed_without_odirectory_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -659,3 +849,79 @@ def test_endpoint_lock_fails_closed_without_odirectory_flag(
         single_instance.endpoint_lock("pc-agent-orb-flag-test"),
     ):
         pass  # unreachable: flags check runs before any open
+
+
+def test_mutex_name_is_environment_independent() -> None:
+    """The Windows named-mutex identity must not depend on TMPDIR/TEMP/TMP.
+
+    The lock directory comes from the passwd DB on POSIX for the same
+    reason a Windows mutex must come from a stable namespace (Global\\ or
+    Local\\, never the process's temporary directory): two processes with
+    different TEMP values must still contend for the same lock, or the
+    mutual exclusion silently evaporates.
+    """
+    name = "pc-agent-orb-uid-envtest"  # same name as the POSIX test
+    base = single_instance._lock_file_name(name)
+    saved = {key: os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")}
+    try:
+        os.environ["TMPDIR"] = "/tmp/attacker-controlled"
+        os.environ["TEMP"] = r"C:\attacker\temp"
+        os.environ["TMP"] = r"C:\attacker\tmp"
+        assert single_instance._lock_file_name(name) == base
+        expected = "Global\\" + base  # _lock_file_name already has the prefix
+        assert single_instance._mutex_name(name) == expected
+        assert single_instance._mutex_name("pc-agent-orb-other") != expected
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows named mutex (kernel32)"
+)
+def test_windows_mutex_is_exclusive_across_threads() -> None:
+    """Two concurrent endpoint_lock sections must serialize (Win32 mutex)."""
+    name = f"pc-agent-orb-t-mutex-{os.getpid()}"
+    inside: list[int] = []
+    overlap = {"flag": False}
+    max_seen = {"n": 0}
+
+    def worker() -> None:
+        with single_instance.endpoint_lock(name):
+            n = len(inside)
+            max_seen["n"] = max(max_seen["n"], n + 1)
+            if n > 0:
+                overlap["flag"] = True
+            inside.append(1)
+            time.sleep(0.05)
+            inside.pop()
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not overlap["flag"], "endpoint_lock sections overlapped"
+    assert max_seen["n"] == 1
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows named mutex (kernel32)"
+)
+def test_windows_endpoint_lock_creates_no_files(tmp_path: Path) -> None:
+    """Windows endpoint_lock must not create any file (mutex = kernel object).
+
+    Regression guard for the lock-path trust chain: a file-creating
+    Windows lock would reintroduce the TEMP/HOME trust the round-4
+    hardening removed.
+    """
+    before = set(Path(tempfile.gettempdir()).glob("pc-agent-orb-*"))
+    with single_instance.endpoint_lock(f"pc-agent-orb-t-nofile-{os.getpid()}"):
+        during = set(Path(tempfile.gettempdir()).glob("pc-agent-orb-*"))
+    assert not (during - before), (during - before)
+    home = Path.home()
+    assert not any(home.glob("pc-agent-orb-lock-*")), list(home.glob("pc-agent-orb-*"))

@@ -8,6 +8,7 @@ installed by this module.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import logging.handlers
 import sys
@@ -21,6 +22,56 @@ __all__ = ["setup_logging"]
 
 _HANDLER_MARKER = "_pc_agent_handler"
 _LOG_FILE_NAME = "pc-agent.log"
+
+
+class _SafeFileHandler(logging.handlers.RotatingFileHandler):
+    """Rotating file handler that never raises on a closed stream.
+
+    ``logging.shutdown()`` (atexit) flushes handlers *outside* emit's
+    try/except; a handler whose stream was already closed — pytest
+    capture/session teardown ordering (observed as
+    ``ValueError: I/O operation on closed file`` on Windows), an
+    interrupted rollover, or a removed log directory — would otherwise
+    escape as an unhandled exception during cleanup. A logging backend
+    must never crash the app (ADR-006 / production hardening).
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with contextlib.suppress(ValueError, OSError):
+            super().emit(record)  # stream closed or file gone — drop the record
+
+    def flush(self) -> None:
+        with contextlib.suppress(ValueError, OSError):
+            super().flush()
+
+    def close(self) -> None:
+        with contextlib.suppress(ValueError, OSError):
+            super().close()
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        with contextlib.suppress(ValueError, OSError):
+            super().handleError(record)  # even the error report stream may be closed
+
+
+class _SafeStreamHandler(logging.StreamHandler):
+    """Stderr console handler that never raises on a closed stream.
+
+    The console stream is captured at setup time (pytest capture,
+    redirected stderr, a Windows console that later disappears);
+    writing to it after close must not break emit/flush/shutdown.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with contextlib.suppress(ValueError, OSError):
+            super().emit(record)
+
+    def flush(self) -> None:
+        with contextlib.suppress(ValueError, OSError):
+            super().flush()
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        with contextlib.suppress(ValueError, OSError):
+            super().handleError(record)
 
 
 def setup_logging(config: LoggingConfig | None = None, *, log_dir: Path | None = None) -> Path:
@@ -39,9 +90,10 @@ def setup_logging(config: LoggingConfig | None = None, *, log_dir: Path | None =
     for handler in list(root.handlers):
         if getattr(handler, _HANDLER_MARKER, False):
             root.removeHandler(handler)
-            handler.close()
+            with contextlib.suppress(ValueError, OSError):
+                handler.close()
 
-    file_handler = logging.handlers.RotatingFileHandler(
+    file_handler = _SafeFileHandler(
         log_file,
         maxBytes=cfg.max_bytes,
         backupCount=cfg.backup_count,
@@ -53,7 +105,7 @@ def setup_logging(config: LoggingConfig | None = None, *, log_dir: Path | None =
     root.addHandler(file_handler)
 
     if cfg.console:
-        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler = _SafeStreamHandler(sys.stderr)
         console_handler.setLevel(level)
         console_handler.setFormatter(logging.Formatter("%(message)s"))
         setattr(console_handler, _HANDLER_MARKER, True)

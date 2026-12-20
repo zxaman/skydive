@@ -74,8 +74,16 @@ def test_primary_lifecycle_runs_and_tears_down() -> None:
     import tempfile
     from pathlib import Path as _P
 
-    path = _P(name) if os.path.isabs(name) else _P(tempfile.gettempdir()) / name
-    assert not path.exists(), "own endpoint must be removed at teardown"
+    if sys.platform == "win32":
+        # Pipe, not a file: teardown must release every handle so the
+        # pipe name disappears (regression for run-2 probe failures).
+        outcome, _, _ = si_module._probe(name)
+        assert outcome is si_module.ProbeOutcome.STALE, (
+            "own pipe still present after teardown"
+        )
+    else:
+        path = _P(name) if os.path.isabs(name) else _P(tempfile.gettempdir()) / name
+        assert not path.exists(), "own endpoint must be removed at teardown"
     # Signal handlers restored (rule: no handler leakage from S2).
     assert signal.getsignal(signal.SIGTERM) == sigterm_before
     assert signal.getsignal(signal.SIGINT) == sigint_before
@@ -211,20 +219,33 @@ def _failed_reasons() -> list[object]:
 def test_run_primary_fails_closed_when_ownership_unverifiable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Review finding 2: peercred unverifiable -> no close(), no unlink."""
+    """Review finding 2: peer-PID proof unverifiable -> no close(), no unlink.
+
+    The proof dispatcher (``endpoint_peer_pid``: SO_PEERCRED on Linux,
+    GetNamedPipeServerProcessId on Windows) returning None must fail
+    closed on every platform; the endpoint must remain untouched, which
+    is asserted via file presence on POSIX and pipe liveness on Windows.
+    """
     name = f"pc-agent-orb-t-unverif-{os.getpid()}"
     server = si_module._make_server()
     assert server.listen(name)
     path = Path(tempfile.gettempdir()) / name
     caught: dict[str, int] = {}
     _stub_flush(monkeypatch, caught)
-    monkeypatch.setattr(si_module, "linux_peer_pid", lambda sock: None)
+    monkeypatch.setattr(si_module, "endpoint_peer_pid", lambda sock: None)
     try:
         with pytest.raises(_Flushed):
             application._run_primary(server, name, "primary")
         assert caught["code"] == 1
         assert server.isListening(), "server was closed without ownership proof"
-        assert path.exists(), "endpoint was unlinked without ownership proof"
+        if sys.platform == "win32":
+            # Named pipe, not a file: liveness is the equivalent property.
+            outcome, _, _ = si_module._probe(name)
+            assert outcome is si_module.ProbeOutcome.CONNECTED, (
+                "endpoint destroyed without ownership proof"
+            )
+        else:
+            assert path.exists(), "endpoint was unlinked without ownership proof"
         assert "ownership_unverifiable" in _failed_reasons()
     finally:
         if server.isListening():  # we own it - normal close is safe

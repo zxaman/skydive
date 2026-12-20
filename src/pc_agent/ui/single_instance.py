@@ -68,10 +68,12 @@ __all__ = [
     "elect",
     "encode_frame",
     "endpoint_lock",
+    "endpoint_peer_pid",
     "flush_and_exit",
     "linux_peer_pid",
     "parse_frame",
     "socket_name",
+    "windows_peer_pid",
 ]
 
 PROTOCOL_VERSION = 1
@@ -395,6 +397,82 @@ def _open_lock_file(name: str, dir_fd: int) -> int:
     return fd
 
 
+def _mutex_name(name: str, *, global_: bool = True) -> str:
+    """Kernel-object name for the Windows endpoint lock (round 6).
+
+    ``Global\\pc-agent-orb-lock-<sha256(name)[:16]>`` — the same digest
+    identity as the POSIX lock file (``_lock_file_name``), so every
+    process using the same endpoint name resolves to exactly one lock
+    object. The name is derived from the endpoint name string only —
+    never from ``TMPDIR``/``TEMP``/``TMP``/``$HOME``/``$XDG_*`` — so it
+    is environment-independent (Qt's pipe location follows no temp env
+    either: pipe names are explicit, not path-derived).
+    """
+    base = _lock_file_name(name)
+    return f"Global\\{base}" if global_ else base
+
+
+def _windows_mutex_acquire(name: str, timeout_ms: int) -> int:
+    """Acquire the named mutex for *name*; fail closed on any error.
+
+    ``CreateMutexW`` + ``WaitForSingleObject`` give flock-equivalent
+    semantics: kernel-atomic exclusion, ownership released automatically
+    when the owning thread exits or the handle closes (crash-safe, no
+    stale locks). ``WAIT_ABANDONED`` (previous owner died holding it)
+    counts as acquired. ``Global\\`` first (cross-session, matching the
+    global named-pipe namespace); falls back to the session-local name
+    if the global object cannot be created.
+    """
+    if sys.platform != "win32":
+        raise RuntimeError("endpoint_lock_unavailable:not_windows")
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    handle = k32.CreateMutexW(None, False, _mutex_name(name))
+    if not handle:
+        handle = k32.CreateMutexW(None, False, _mutex_name(name, global_=False))
+    if not handle:
+        raise RuntimeError(
+            f"endpoint_lock_unavailable:CreateMutex:{ctypes.get_last_error()}"
+        )
+    if not isinstance(handle, int):  # defensive: c_void_p-style handles
+        handle = handle.value or 0
+    # INFINITE when timeout_ms is 0xFFFFFFFF; WAIT_OBJECT_0=0,
+    # WAIT_ABANDONED=0x80 (previous owner died — we own it now).
+    result = k32.WaitForSingleObject(handle, timeout_ms & 0xFFFFFFFF)
+    if result not in (0, 0x80):
+        k32.CloseHandle(handle)
+        raise RuntimeError(f"endpoint_lock_unavailable:wait:{result}")
+    return int(handle)
+
+
+def _windows_mutex_release(handle: int) -> None:
+    """Release and close the mutex handle (best-effort; close alone
+    also drops ownership, so cleanup cannot leak the lock)."""
+    if sys.platform != "win32":
+        raise RuntimeError("endpoint_lock_unavailable:not_windows")
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+    k32.ReleaseMutex.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle.restype = wintypes.BOOL
+    with contextlib.suppress(Exception):
+        k32.ReleaseMutex(handle)
+    with contextlib.suppress(Exception):
+        k32.CloseHandle(handle)
+
+
 @contextmanager
 def endpoint_lock(name: str) -> Iterator[None]:
     """Cross-process mutex serializing endpoint bind/unbind (ADR-006).
@@ -404,7 +482,8 @@ def endpoint_lock(name: str) -> Iterator[None]:
     and every bind must re-probe while holding it. That makes the
     verify -> close -> re-listen sequence atomic across processes:
     a competitor cannot bind inside another process's critical section,
-    so ``close()`` can only ever unlink our own binding.
+    so ``close()`` can only ever unlink our own binding (POSIX) and no
+    competitor can bind inside another's verify/close window (Windows).
 
     POSIX: exclusive ``flock`` on the file resolved by
     :func:`_lock_file_name` inside the validated directory chain of
@@ -418,17 +497,30 @@ def endpoint_lock(name: str) -> Iterator[None]:
     full directory trust chain and any missing ``O_NOFOLLOW``/
     ``O_DIRECTORY`` flag).
 
-    Windows: no-op — named-pipe handles have no path-unlink semantics
-    and bind is exclusive; the existing listen-failure branches already
-    resolve races (ADR-006).
+    Windows: kernel named mutex (round 6) — ``CreateMutexW``/
+    ``WaitForSingleObject`` on :func:`_mutex_name`. Qt's Windows
+    ``listen()`` is **not** exclusive (no ``FILE_FLAG_FIRST_PIPE_INSTANCE``,
+    ``PIPE_UNLIMITED_INSTANCES`` — qtbase qlocalserver_win.cpp), so the
+    old documented no-op rested on a false premise: two racers could both
+    bind and the confirm step was nondeterministic. The mutex restores
+    the same serialization the flock provides on POSIX; ownership is
+    released on process exit/crash (``WAIT_ABANDONED`` is treated as
+    acquired). The mechanism follows the real platform
+    (``sys.platform``), not the ``_is_windows()`` policy seam, so
+    Windows-policy unit tests can still run on POSIX CI.
 
-    Reentrancy: acquiring twice in the same process self-deadlocks
-    (flock is per open-file-description) — each code path acquires at
-    most once and never nests (elect -> ``_bind_and_claim`` OR
-    ``_run_primary`` OR teardown).
+    Reentrancy: POSIX flock self-deadlocks on re-acquisition (per open
+    file description); the Windows mutex is thread-recursive but is held
+    exactly once per path anyway. Each code path acquires at most once
+    and never nests (elect -> ``_bind_and_claim`` OR ``_run_primary``
+    OR teardown).
     """
-    if _is_windows():
-        yield
+    if sys.platform == "win32":
+        handle = _windows_mutex_acquire(name, 0xFFFFFFFF)  # INFINITE
+        try:
+            yield
+        finally:
+            _windows_mutex_release(handle)
         return
     filename = _lock_file_name(name)
     dir_fd = _lock_directory()
@@ -478,6 +570,52 @@ def linux_peer_pid(sock: QLocalSocket) -> int | None:
         return int(cred.pid)
     except Exception:
         return None
+
+
+def windows_peer_pid(sock: QLocalSocket) -> int | None:
+    """Return the server PID behind *sock* on Windows (round 6).
+
+    Uses ``GetNamedPipeServerProcessId`` (kernel32, Vista+) on the
+    client-side pipe handle — the Windows analogue of ``SO_PEERCRED``:
+    after ``connectToServer`` succeeds, the OS reports which process
+    owns the pipe instance we connected to. Returns None when
+    unavailable (not Windows, invalid handle, or the call failed) so
+    callers fail closed, exactly like the POSIX path.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        handle = sock.socketDescriptor()
+        if not handle or handle == -1:
+            return None
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetNamedPipeServerProcessId.argtypes = (
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.ULONG),
+        )
+        k32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+        pid = wintypes.ULONG()
+        if not k32.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)):
+            return None
+        return int(pid.value)
+    except Exception:
+        return None
+
+
+def endpoint_peer_pid(sock: QLocalSocket) -> int | None:
+    """Platform-dispatched ownership proof for a connected probe socket.
+
+    Linux: ``SO_PEERCRED`` (server process id). Windows:
+    ``GetNamedPipeServerProcessId`` (server process id of the pipe
+    instance we connected to). Other platforms / any OS failure:
+    None -> callers fail closed (ADR-006).
+    """
+    if sys.platform == "win32":
+        return windows_peer_pid(sock)
+    return linux_peer_pid(sock)
 
 
 def _endpoint_identity(name: str) -> tuple[int, int, int] | None:
@@ -607,6 +745,23 @@ def _complete_secondary(
     if QCoreApplication.instance() is None:
         QCoreApplication(["pc-agent"])
     sent, send_ms, error = _send_show_orb(sock)
+    if not sent and sys.platform == "win32":
+        # Windows named pipes are created with a zero-byte buffer
+        # (qtbase qlocalserver_win.cpp: BUFSIZE 0): a write completes
+        # only when the reader consumes it, and a primary that has not
+        # reached its event yet — or whose pre-rebind listener was
+        # closed under us by step (b) — makes the first attempt fail.
+        # One bounded retry on a fresh connection: by then the primary
+        # is on its post-rebind endpoint and reading. Success-path
+        # timing (and POSIX behavior) are unchanged; show_orb is
+        # idempotent so a late-completing first frame is harmless.
+        with contextlib.suppress(Exception):
+            sock.disconnectFromServer()
+        outcome, fresh, _ = _probe(name)
+        if outcome is ProbeOutcome.CONNECTED and fresh is not None:
+            sock = fresh
+            retried, retry_ms, retry_error = _send_show_orb(fresh)
+            sent, send_ms, error = retried, send_ms + retry_ms, retry_error
     with contextlib.suppress(Exception):
         sock.disconnectFromServer()
     elapsed_ms = (time.perf_counter() - start) * 1000
