@@ -111,7 +111,7 @@ hardcoded. Then:
 ```bat
 .venv\Scripts\pc-agent --version
 .venv\Scripts\pc-agent
-.venv\Scripts\pc-agent --orb     :: Phase 2 S2: single-instance orb lifecycle (window in S4)
+.venv\Scripts\pc-agent --orb     :: Phase 2 S4.4: single-instance primary launches the orb window, restores its saved position, shows it at startup
 .venv\Scripts\pytest          :: available with --dev
 ```
 
@@ -142,7 +142,7 @@ pip install -e ".[dev]"
 
 pc-agent --version                 # print version
 pc-agent                           # initialize config + logging, report readiness
-pc-agent --orb                     # Phase 2 S2: single-instance orb (window in S4)
+pc-agent --orb                     # Phase 2 S4.4: single-instance primary launches the orb window, restores its saved position, shows it at startup
 python -m pc_agent                 # equivalent module form
 ```
 
