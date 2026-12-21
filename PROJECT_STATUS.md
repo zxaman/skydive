@@ -1,13 +1,13 @@
 # PC Agent — Project Status
 
-**Updated:** 2026-12-21 · **Stage:** Phase 2 — 🚧 **in progress** (Sprint 2.1 tasks **S0 ✅ merged, S1 complete — awaiting review, S2 ✅ merged (`439c6e6`), S3 ✅ merged (`cf1fbd4`), S4.1 ✅ merged (`8d5cf71`), S4.2 complete — awaiting review**) · Phase 1 ✅ completed (Windows verified)
+**Updated:** 2026-12-21 · **Stage:** Phase 2 — 🚧 **in progress** (Sprint 2.1 tasks **S0 ✅ merged, S1 complete — awaiting review, S2 ✅ merged (`439c6e6`), S3 ✅ merged (`cf1fbd4`), S4.1 ✅ merged (`8d5cf71`), S4.2 complete + Windows-verified — PR #10 awaiting user's final merge decision**) · Phase 1 ✅ completed (Windows verified)
 
 ## Milestones and phases
 
 | # | Milestone | Phase | Scope | Status |
 |---|---|---|---|---|
 | 1 | Foundation | **Phase 1 — Core foundation** | Python architecture, project structure, dependencies, configuration, logging, testing | ✅ **Completed — verified on Windows** |
-| 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | 🟡 **In progress — Sprint 2.1 (S0 + S1 + S2 + S3 + S4.1 ✅ merged, S4.2 done)** |
+| 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | 🟡 **In progress — Sprint 2.1 (S0 + S1 + S2 + S3 + S4.1 ✅ merged; S4.2 complete + Windows-verified — PR #10 awaiting user's final merge decision; S4.3/S4.4 not started)** |
 | 2 | AI intelligence | Phase 3 — LLM integration | Ollama, Nemotron/cloud adapters, model selection, multilingual understanding, tool calling | ⬜ Not started |
 | 2 | AI intelligence | Phase 4 — Agent brain | Intent recognition, planning, tool registry, context, orchestration, hybrid autonomy | ⬜ Not started |
 | 3 | Computer control | Phase 5 — Mouse & keyboard engine | Input control, natural speed, window management, Windows UIA | ⬜ Not started |
@@ -67,7 +67,7 @@ execution). Phase 1 is therefore marked **completed**.
 
 | Item | Notes |
 |---|---|
-| S4.2 review | Position restoration adapter (`restore_orb_position`, S3-reuse only) complete — awaiting user review before S4.3 (dragging + persistence) / S4.4 (lifecycle integration) |
+| S4.2 final merge decision | Implementation, independent review and Windows 11 verification (158 passed / 18 skipped / 0 failed) complete — PR #10 open, awaiting the user's final merge decision; S4.3 (dragging + persistence) / S4.4 (lifecycle integration) not started |
 | Post-merge Windows runs (S2 `df3d0c7`/`439c6e6`; S3 `cf1fbd4`; S4.1 `8d5cf71`) | S2 expected 116 = 98 passed / 18 skipped; S3 expected 167 = 149 passed / 18 skipped; S4.1 expected 170 = 152 passed / 18 skipped; not yet reported |
 | CI pipeline (GitHub Actions) | Not in Phase 1 scope list; recommended for Phase 2 start |
 | Windows-native items for Phase 2 | Tray, global hotkeys and DPI behaviour still need verification on Windows during Phase 2 |
