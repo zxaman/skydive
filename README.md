@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1 and S4.2 merged; S4.3 complete, PR #11 open — Windows verification pending; S4.4 not started) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1, S4.2 and S4.3 merged; S4.4 complete, PR #12 open — Windows verification pending) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Independent review + Windows 11 verification of PR #11 (S4.3, dragging + position persistence); S4.4 (lifecycle integration) not started |
+| **Next** | Independent review + Windows 11 verification of PR #12 (S4.4, orb lifecycle integration) |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
@@ -43,14 +43,14 @@ the window's actual dimensions, and moves the existing window, and dragging
 with position persistence (S4.3): left-button dragging inside the painted
 circle with cursor-offset preservation, live screen-clamped movement, and
 `orb_state.json` saved only after a meaningful drag release (fail-soft —
-persistence errors are logged, never crash the UI) — components only, not
-yet wired to the CLI (application lifecycle integration is S4.4, not
-started).
+persistence errors are logged, never crash the UI), and the orb lifecycle
+integration (S4.4): the primary `pc-agent --orb` creates exactly one orb
+window, restores its saved position before the first display, shows it at
+startup, raises the same window on every `show_orb` IPC request, and
+closes it during shutdown — secondary processes stay GUI-free.
 
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
-automation, tray and CLI lifecycle wiring (S4.4 — the S4.1 window, S4.2 restore
-adapter and S4.3 dragging/persistence exist as components but are not launched
-from the CLI), voice.
+automation, tray, voice.
 
 ## Architecture (summary)
 

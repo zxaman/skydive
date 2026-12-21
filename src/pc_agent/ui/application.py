@@ -10,8 +10,11 @@ Implements the S2 plan Revision 4 sequence:
 4. Production exit paths are OS signals only (no shutdown IPC command);
    teardown removes only an endpoint this process created.
 
-The orb *window* is S4; ``_on_show_orb`` is deliberately a no-op hook
-until then. See ``docs/adr/ADR-006-single-instance-and-lifecycle.md``.
+The orb *window* is S4.4: the primary creates exactly one
+:class:`~pc_agent.ui.orb_window.OrbWindow`, restores its saved position
+*before* first display, shows it at startup, and answers ``show_orb``
+IPC by raising that same window (never a new one); teardown closes it.
+See ``docs/adr/ADR-006-single-instance-and-lifecycle.md``.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import os
 import signal
 import time
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from PySide6.QtCore import QCoreApplication, QTimer
@@ -30,19 +33,39 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from pc_agent.ui import single_instance
 from pc_agent.ui.single_instance import CMD_SHOW_ORB, FrameError, Role, parse_frame
 
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QWidget
+
 logger = structlog.get_logger(__name__)
 
 __all__ = ["run_orb_application"]
 
 _MAX_BUFFER = single_instance.MAX_FRAME_BYTES
 
+#: The primary process's single orb window (S4.4). Set by
+#: ``_run_primary`` once endpoint ownership is proven, cleared by
+#: ``_teardown``. Secondary processes never reach either path, and the
+#: orb modules are only imported lazily inside ``_run_primary``, so a
+#: secondary never loads the orb window code at all.
+_orb_window: QWidget | None = None
+
 
 def _on_show_orb() -> None:
-    """Handle a received ``show_orb`` request.
+    """Handle a received ``show_orb`` request (S4.4): show + raise.
 
-    S2: log-only no-op. S4 wires the actual window display here
-    (``window.show(); window.raise_()``) — explicitly out of S2 scope.
+    Reuses the primary's single window — repeated IPC requests never
+    create additional windows. A request arriving before startup
+    finished creating the window is logged and dropped fail-soft.
     """
+    window = _orb_window
+    if window is None:
+        # Startup race: the server wiring can accept a frame before
+        # the window exists (both happen right after ownership proof).
+        logger.warning("orb_show_orb_no_window")
+        return
+    window.show()
+    window.raise_()
+    logger.info("orb_window_shown", source="ipc", x=window.x(), y=window.y())
 
 
 def _handle_frame(raw: bytes) -> None:
@@ -234,6 +257,16 @@ def _teardown(
             server.close()
             with contextlib.suppress(OSError):
                 QLocalServer.removeServer(name)
+    # S4.4: release the orb window with the rest of the UI state.
+    # Idempotent (done-flag above): safe from aboutToQuit and from the
+    # post-exec path; the module-level reference is cleared so a later
+    # run_orb_application() starts from a clean slate.
+    window = state.get("window")
+    if window is not None:
+        window.close()
+        window.deleteLater()
+    global _orb_window
+    _orb_window = None
     _restore_signal_handlers(previous_handlers)
 
 
@@ -417,6 +450,31 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
 
     app.aboutToQuit.connect(_about_to_quit)
     logger.info("orb_app_started", pid=os.getpid(), socket=name, mode=mode)
+
+    # S4.4: the primary's one and only orb window — created after
+    # ownership is proven, position restored BEFORE the first display,
+    # then shown for the startup. Lazy imports keep Qt GUI modules and
+    # the orb components out of secondary processes entirely.
+    from pc_agent.ui.orb_positioning import restore_orb_position
+    from pc_agent.ui.orb_window import OrbWindow
+
+    global _orb_window
+    _orb_window = OrbWindow()
+    logger.info("orb_window_created", pid=os.getpid())
+    restored = restore_orb_position(_orb_window)
+    logger.info(
+        "orb_window_restored",
+        x=restored.x,
+        y=restored.y,
+        screen=restored.screen,
+        clamped=restored.clamped,
+    )
+    _orb_window.show()
+    logger.info(
+        "orb_window_shown", source="startup", x=_orb_window.x(), y=_orb_window.y()
+    )
+    state["window"] = _orb_window
+
     rc = int(_exec_event_loop(app))
     _teardown(server, name, previous, state)  # covers stubbed exec / exceptions
     logger.info("orb_app_quit", reason=state["reason"], exit_code=rc)
