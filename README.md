@@ -9,7 +9,7 @@ Siri-like **floating orb** that stays on top of the Windows desktop. The user gi
 natural-language instructions (English, Hindi, Hinglish — text or voice) and the AI
 engine controls the actual computer: mouse, keyboard, windows, browser, files.
 
-> **Repository:** `zxaman/skydive` · **Current stage:** Phase 1 — Core Foundation · **Methodology:** Agile
+> **Repository:** `zxaman/skydive` · **Current stage:** Phase 2 — Floating AI Orb · **Methodology:** Agile
 
 ---
 
@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 + S3 + S4.1 merged, S4.2 done) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3 and S4.1 merged; S4.2 complete and Windows-verified, awaiting user approval to merge; S4.3 and S4.4 not started) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Sprint 2.1 — S4.2 awaiting review; next story per approved plan |
+| **Next** | User's final review and merge decision on PR #10 (S4.2, Windows-verified); S4.3 (dragging + persistence) and S4.4 (lifecycle integration) not started — pending approval |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
