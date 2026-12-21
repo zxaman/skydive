@@ -19,20 +19,23 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 done) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 merged, S3 done) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Sprint 2.1 — S2 awaiting review; next story per approved plan |
+| **Next** | Sprint 2.1 — S3 awaiting review; next story per approved plan (S4: orb window) |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
 infrastructure, documentation and architectural decision records.
 
 **Phase 2 (Sprint 2.1) delivered so far:** PySide6-Essentials dependency with Qt
-import smoke tests (S0), `pc-agent --orb` entry-point routing (S1, ADR-004), and
-the single-instance election + application lifecycle for `--orb` (S2, ADR-006):
+import smoke tests (S0), `pc-agent --orb` entry-point routing (S1, ADR-004), the
+single-instance election + application lifecycle for `--orb` (S2, ADR-006):
 first instance becomes the primary (Qt event loop, `QLocalServer` endpoint), a
 second instance delivers `show_orb` and exits without starting a GUI, OS-signal
-shutdown with clean teardown.
+shutdown with clean teardown, and the orb position persistence + screen-boundary
+foundation (S3, ADR-007): versioned `orb_state.json` state file, logical-pixel
+coordinates, multi-monitor/DPI-safe clamped restore logic — the window itself is
+still S4.
 
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
 automation, floating orb window (S4), voice.
