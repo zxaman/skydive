@@ -86,6 +86,15 @@ def test_corrupt_json_returns_none(tmp_path: Path) -> None:
     assert load_state(target) is None
 
 
+def test_invalid_utf8_fails_soft(tmp_path: Path) -> None:
+    # Not decodable UTF-8: read_text raises UnicodeDecodeError — a ValueError
+    # that the OSError handler does not catch — so load_state must catch it
+    # explicitly and fail soft (review finding 1).
+    target = tmp_path / "state.json"
+    target.write_bytes(b'{"version": 1, "x": \xff, "y": 2}')
+    assert load_state(target) is None
+
+
 @pytest.mark.parametrize("content", ["[]", '"a string"', "42"])
 def test_non_object_json_returns_none(tmp_path: Path, content: str) -> None:
     target = tmp_path / "state.json"
@@ -133,6 +142,27 @@ def test_save_is_atomic_and_leaves_no_temp_files(tmp_path: Path) -> None:
     entries = sorted(p.name for p in tmp_path.iterdir())
     assert entries == ["orb_state.json"]
     assert load_state(target) == OrbState(x=3, y=4)
+
+
+def test_save_failure_cleans_temp_and_preserves_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Injected os.replace failure: cleanup branch of save_state (finding 3).
+
+    Contract: save failures re-raise loudly, keep any existing state file
+    byte-identical, and leave no temporary file behind.
+    """
+    target = tmp_path / "state.json"
+    save_state(OrbState(x=1, y=2), target)  # seed a known-good file
+
+    def _boom(src: object, dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("os.replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        save_state(OrbState(x=9, y=9), target)
+    assert load_state(target) == OrbState(x=1, y=2)  # original preserved
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]  # temp cleaned
 
 
 def test_save_payload_shape_is_versioned_json_object(tmp_path: Path) -> None:

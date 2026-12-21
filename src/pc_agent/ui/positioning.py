@@ -122,6 +122,13 @@ def load_state(path: Path | None = None) -> OrbState | None:
         raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except UnicodeDecodeError as exc:
+        # A ValueError, NOT an OSError — must be caught explicitly or it
+        # escapes the never-raises contract (review finding 1).
+        logger.warning(
+            "orb_state_corrupt", path=str(target), reason="invalid_utf8", error=str(exc)
+        )
+        return None
     except OSError as exc:
         logger.warning("orb_state_unreadable", path=str(target), error=str(exc))
         return None
