@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3 and S4.1 merged; S4.2 complete and Windows-verified, awaiting user approval to merge; S4.3 and S4.4 not started) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1 and S4.2 merged; S4.3 complete, PR #11 open — Windows verification pending; S4.4 not started) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | User's final review and merge decision on PR #10 (S4.2, Windows-verified); S4.3 (dragging + persistence) and S4.4 (lifecycle integration) not started — pending approval |
+| **Next** | Independent review + Windows 11 verification of PR #11 (S4.3, dragging + position persistence); S4.4 (lifecycle integration) not started |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
@@ -36,17 +36,21 @@ shutdown with clean teardown, and the orb position persistence + screen-boundary
 foundation (S3, ADR-007): versioned `orb_state.json` state file, logical-pixel
 coordinates, multi-monitor/DPI-safe clamped restore logic, and the floating orb
 window foundation (S4.1): a reusable frameless, translucent, always-on-top
-64×64 logical-pixel window with a static circular placeholder orb, and the
+64×64 logical-pixel window with a static circular placeholder orb, the
 position restoration adapter (S4.2): `restore_orb_position()` loads saved
 state (or the S3 default), resolves against the live screen topology using
-the window's actual dimensions, and moves the existing window — components
-only, not yet wired to the CLI (dragging/persistence-on-movement is S4.3,
-application lifecycle integration is S4.4; both pending approval).
+the window's actual dimensions, and moves the existing window, and dragging
+with position persistence (S4.3): left-button dragging inside the painted
+circle with cursor-offset preservation, live screen-clamped movement, and
+`orb_state.json` saved only after a meaningful drag release (fail-soft —
+persistence errors are logged, never crash the UI) — components only, not
+yet wired to the CLI (application lifecycle integration is S4.4, not
+started).
 
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
-automation, orb dragging/persistence-on-movement/tray and CLI lifecycle wiring
-(S4.3/S4.4 — the S4.1 window and S4.2 restore adapter exist as components but are not
-launched from the CLI), voice.
+automation, tray and CLI lifecycle wiring (S4.4 — the S4.1 window, S4.2 restore
+adapter and S4.3 dragging/persistence exist as components but are not launched
+from the CLI), voice.
 
 ## Architecture (summary)
 
