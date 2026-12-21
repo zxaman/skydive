@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 merged, S3 done) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 + S3 merged, S4.1 done) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Sprint 2.1 — S3 awaiting review; next story per approved plan (S4: orb window) |
+| **Next** | Sprint 2.1 — S4.1 awaiting review; next story per approved plan (S4: orb window) |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
@@ -34,11 +34,14 @@ first instance becomes the primary (Qt event loop, `QLocalServer` endpoint), a
 second instance delivers `show_orb` and exits without starting a GUI, OS-signal
 shutdown with clean teardown, and the orb position persistence + screen-boundary
 foundation (S3, ADR-007): versioned `orb_state.json` state file, logical-pixel
-coordinates, multi-monitor/DPI-safe clamped restore logic — the window itself is
-still S4.
+coordinates, multi-monitor/DPI-safe clamped restore logic, and the floating orb
+window foundation (S4.1): a reusable frameless, translucent, always-on-top
+64×64 logical-pixel window with a static circular placeholder orb — a component
+only, not yet wired to the CLI (remaining S4 tasks pending approval).
 
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
-automation, floating orb window (S4), voice.
+automation, orb interaction/dragging/persistence/tray (S4.2+; the S4.1 window component
+exists but is not launched from the CLI), voice.
 
 ## Architecture (summary)
 
