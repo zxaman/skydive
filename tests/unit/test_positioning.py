@@ -154,6 +154,7 @@ def test_save_failure_cleans_temp_and_preserves_target(
     """
     target = tmp_path / "state.json"
     save_state(OrbState(x=1, y=2), target)  # seed a known-good file
+    original_bytes = target.read_bytes()
 
     def _boom(src: object, dst: object) -> None:
         raise OSError("simulated replace failure")
@@ -161,7 +162,8 @@ def test_save_failure_cleans_temp_and_preserves_target(
     monkeypatch.setattr("os.replace", _boom)
     with pytest.raises(OSError, match="simulated replace failure"):
         save_state(OrbState(x=9, y=9), target)
-    assert load_state(target) == OrbState(x=1, y=2)  # original preserved
+    assert target.read_bytes() == original_bytes  # preserved byte-for-byte
+    assert load_state(target) == OrbState(x=1, y=2)  # semantic check kept
     assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]  # temp cleaned
 
 
