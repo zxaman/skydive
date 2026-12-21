@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Literal
 
 import structlog
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from pc_agent.config.settings import app_config_dir
 
@@ -54,7 +54,14 @@ class OrbState(BaseModel):
     The orb's footprint is deliberately not persisted — S4 passes its size
     to :func:`resolve_position`, so a future size change can never
     invalidate saved coordinates (ADR-007).
+
+    Strict schema (approved review finding): exact types only — no
+    string/float coercion, no bools as coordinates — and no unknown
+    fields, so malformed state is rejected and fails soft through
+    :func:`load_state`.
     """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
 
     version: Literal[1] = 1
     x: int
@@ -146,7 +153,9 @@ def load_state(path: Path | None = None) -> OrbState | None:
     if version is None:
         logger.warning("orb_state_corrupt", path=str(target), reason="missing_version")
         return None
-    if version != 1:
+    # Exact-int check: Literal[1] matches True/1.0 by equality, so the
+    # gate must reject non-int versions before model validation.
+    if type(version) is not int or version != 1:
         logger.warning("orb_state_unsupported_version", path=str(target), version=version)
         return None
     try:

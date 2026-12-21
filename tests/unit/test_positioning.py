@@ -55,6 +55,50 @@ def test_orb_state_accepts_negative_coordinates() -> None:
     assert (state.x, state.y) == (-2560, -1440)
 
 
+# ------------------------------------------------------- strict schema (review fix)
+
+
+def test_orb_state_rejects_string_coordinates() -> None:
+    with pytest.raises(ValidationError):
+        OrbState.model_validate({"version": 1, "x": "10", "y": 2})
+
+
+def test_orb_state_rejects_boolean_coordinates() -> None:
+    with pytest.raises(ValidationError):
+        OrbState.model_validate({"version": 1, "x": True, "y": 2})
+
+
+def test_orb_state_rejects_unknown_fields(tmp_path: Path) -> None:
+    payload = {"version": 1, "x": 1, "y": 2, "width": 96}
+    with pytest.raises(ValidationError):
+        OrbState.model_validate(payload)
+    # ...and the persistence boundary fails soft on the same payload
+    target = tmp_path / "state.json"
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    assert load_state(target) is None
+
+
+def test_orb_state_rejects_missing_required_fields() -> None:
+    with pytest.raises(ValidationError):
+        OrbState.model_validate({"version": 1, "x": 1})  # y missing
+    with pytest.raises(ValidationError):
+        OrbState.model_validate({"version": 1, "y": 2})  # x missing
+
+
+def test_orb_state_accepts_valid_version_1_state() -> None:
+    state = OrbState.model_validate({"version": 1, "x": -120, "y": 1320, "screen": "DP-2"})
+    assert state == OrbState(x=-120, y=1320, screen="DP-2")
+
+
+def test_orb_state_rejects_non_integer_version_values(tmp_path: Path) -> None:
+    # Literal[1] matches by equality, so load_state's exact-int gate is
+    # what stops bool/float versions at the persistence boundary.
+    for bad in (True, 1.0, "1"):
+        target = tmp_path / f"state-{bad!r}.json"
+        target.write_text(json.dumps({"version": bad, "x": 1, "y": 2}), encoding="utf-8")
+        assert load_state(target) is None
+
+
 # --------------------------------------------------------------------- persistence
 
 
