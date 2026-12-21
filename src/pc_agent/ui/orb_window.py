@@ -15,7 +15,9 @@ Qt window hosting a static circular placeholder orb:
   drag toggles the contextual panel (:class:`~pc_agent.ui.orb_panel.
   OrbPanel`, lazily created and owned here; Escape/drag/shutdown close
   it). A meaningful drag never opens the panel and closes it instead.
-  The drag threshold and circle hit area are unchanged.
+  The drag threshold and circle hit area are unchanged. The panel is an
+  owned ``Qt.Tool`` window of this orb (S4.5.2): Windows then shows a
+  single PC Agent taskbar entry and no separate Alt+Tab application.
 
 Creates no ``QApplication`` / ``QGuiApplication`` and no event loop of
 its own: the component is independently constructible in any process
@@ -304,7 +306,10 @@ class OrbWindow(QWidget):
         from pc_agent.ui.orb_panel import OrbPanel
 
         if self._panel is None:
-            self._panel = OrbPanel()
+            # Owner = this orb window (S4.5.2): the panel becomes an
+            # owned tool window — one PC Agent taskbar entry, no
+            # separate Alt+Tab application on Windows.
+            self._panel = OrbPanel(self)
         self._panel.open_relative_to(self.frameGeometry())
 
     def _close_panel(self, reason: str) -> None:

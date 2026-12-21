@@ -1,10 +1,18 @@
-"""Contextual panel foundation (Phase 2 — S4.5.1).
+"""Contextual panel foundation (Phase 2 — S4.5.1, ownership S4.5.2).
 
 A compact, frameless, always-on-top companion window to the floating
 orb: opened by clicking the orb, dismissed by clicking the orb again,
 pressing Escape, or dragging the orb. The panel is a *foundation only* —
 a minimal placeholder layout demonstrating open/close; real Pause /
 Resume / Stop / Mute / Settings controls belong to later tasks.
+
+Window ownership (S4.5.2): the panel is constructed with its
+:class:`~pc_agent.ui.orb_window.OrbWindow` as parent and shown with
+``Qt.Tool`` — an *owned tool window*. On Windows that yields a single
+PC Agent taskbar entry and no separate Alt+Tab application for the
+panel (``WS_EX_TOOLWINDOW`` + owner), while the panel stays above its
+orb and closes with it. Placement, toggle/Escape/drag dismissal and
+single-instance reuse are unchanged from S4.5.1.
 
 Separation of concerns:
 
@@ -83,9 +91,15 @@ class OrbPanel(QWidget):
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
+        # Passing the orb window as parent makes this an *owned* window
+        # (S4.5.2): the owner relationship plus the Tool flag below are
+        # what Windows needs to fold the panel into the orb's single
+        # taskbar entry and keep it out of Alt+Tab.
         super().__init__(parent)
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(*PANEL_SIZE)

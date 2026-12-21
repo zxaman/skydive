@@ -284,6 +284,41 @@ def test_placement_is_edge_aware_and_never_covers_the_orb() -> None:
     _assert_ok(_run_offscreen(_script(body)), "EDGE_PLACEMENT_OK")
 
 
+def test_panel_is_owned_tool_window_of_orb() -> None:
+    # S4.5.2: the panel is an *owned Qt.Tool window* of its orb — on
+    # Windows that means one PC Agent taskbar entry and no separate
+    # Alt+Tab application (WS_EX_TOOLWINDOW + owner). Ownership and
+    # flags must survive close/reopen reuse without duplicate widgets.
+    body = """
+        state = tmp / "owned.json"
+        window = OrbWindow(state_path=state)
+        window.move(400, 400)
+        window.show()
+        app.processEvents()
+
+        _click(window, 432, 432)
+        panel = _panel_of(window)
+        assert panel is not None and panel.isVisible(), "panel must be open"
+        assert panel.parent() is window, "panel must be owned by the orb window"
+        assert panel.isWindow(), "panel must stay a window (not a child widget)"
+        flags = panel.windowFlags()
+        assert flags & Qt.WindowType.Tool, "panel must be a Qt.Tool window"
+        assert flags & Qt.WindowType.FramelessWindowHint, "panel stays frameless"
+        assert flags & Qt.WindowType.WindowStaysOnTopHint, "panel stays on top"
+
+        # Ownership + flags survive the toggle cycle (reuse, no duplicates).
+        _click(window, 432, 432)
+        assert not panel.isVisible(), "second click closes"
+        _click(window, 432, 432)
+        assert panel.isVisible() and _panel_of(window) is panel, "reopen reuses"
+        assert panel.parent() is window, "ownership must survive reuse"
+        assert panel.windowFlags() & Qt.WindowType.Tool, "flags must survive reuse"
+        assert len(_live_panels()) == 1, "exactly one panel widget"
+        print("OWNED_TOOL_WINDOW_OK")
+    """
+    _assert_ok(_run_offscreen(_script(body)), "OWNED_TOOL_WINDOW_OK")
+
+
 def test_teardown_with_panel_open_hides_and_releases_it() -> None:
     # Item 7: closing the window (teardown path) with the panel open
     # hides the panel and releases the reference — no visible orphan.
