@@ -1,26 +1,53 @@
-"""Floating orb window foundation (Phase 2, S4.1).
+"""Floating orb window (Phase 2 — S4.1 foundation, S4.3 dragging).
 
 A reusable, frameless, translucent, always-on-top 64x64 logical-pixel
-Qt window hosting a static circular placeholder orb. Pure presentation:
+Qt window hosting a static circular placeholder orb:
 
-- no dragging or mouse interaction,
-- no position restore/save (S3 positioning stays unwired),
-- no tray, hotkeys, popover or lifecycle behavior,
-- no QApplication and no event loop of its own.
+- **Presentation (S4.1):** static circular gradient rendering only —
+  no animations, no tray / hotkey / popover / lifecycle behavior.
+- **Interaction (S4.3):** left-button dragging *inside the painted
+  circle* with cursor-offset preservation (no jump), live
+  full-visibility clamping through the existing S3 resolver, and
+  position persistence on a meaningful drag release only (fail-soft:
+  persistence errors are logged, never crash the UI).
 
-The component is independently constructible in any process that already
-owns a QApplication. The S2/S3 invariant stands: tests never create an
-application in the shared pytest process — the window is exercised in an
-offscreen subprocess instead.
+Creates no ``QApplication`` / ``QGuiApplication`` and no event loop of
+its own: the component is independently constructible in any process
+that already owns a QApplication. Position restoration stays in
+:func:`pc_agent.ui.orb_positioning.restore_orb_position` (S4.2);
+application lifecycle wiring belongs to S4.4. The S2/S3/S4.1 invariant
+stands: tests never create an application in the shared pytest process —
+the window is exercised in an offscreen subprocess instead.
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPaintEvent, QPen, QRadialGradient
+from pathlib import Path
+
+import structlog
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import QWidget
 
-__all__ = ["ORB_WINDOW_SIZE", "OrbWindow"]
+from pc_agent.ui.positioning import (
+    OrbState,
+    ScreenMetrics,
+    resolve_position,
+    save_state,
+    screens_from_qgui,
+)
+
+__all__ = ["DRAG_THRESHOLD", "ORB_WINDOW_SIZE", "OrbWindow"]
+
+logger = structlog.get_logger(__name__)
 
 #: Single source of truth for the window footprint (logical pixels).
 ORB_WINDOW_SIZE = 64
@@ -29,16 +56,40 @@ ORB_WINDOW_SIZE = 64
 #: surrounding window area stays visibly transparent on all sides.
 _ORB_INSET = 4
 
+#: Minimum cursor travel in logical pixels (Qt's default drag-start
+#: distance) — combined with an actual window-position change — before a
+#: release persists state. Clicks and sub-threshold jitter never write.
+DRAG_THRESHOLD = 4
+
+#: Hit area: the painted circle (window half-size minus the inset).
+_ORB_HIT_RADIUS = ORB_WINDOW_SIZE / 2 - _ORB_INSET
+
+
+def _screen_at(x: int, y: int, screens: list[ScreenMetrics]) -> ScreenMetrics | None:
+    """Return the screen whose work area contains ``(x, y)``, else ``None``.
+
+    Pure topology helper for drag targeting: signed coordinates (monitors
+    left of / above the primary) and layout gaps between monitors are
+    handled by returning ``None`` so the caller can pick a fallback. No
+    Qt required.
+    """
+    for screen in screens:
+        if screen.x <= x < screen.right and screen.y <= y < screen.bottom:
+            return screen
+    return None
+
 
 class OrbWindow(QWidget):
-    """Frameless, translucent, always-on-top orb window (S4.1).
+    """Frameless, translucent, always-on-top orb window (S4.1 + S4.3).
 
-    Static placeholder rendering only: a centered circular gradient
-    sphere that establishes the visual foundation for the future
-    listening / thinking / execution states (later S4 tasks).
+    Static placeholder rendering (S4.1) plus left-button dragging with
+    cursor-offset preservation, resolver-based visibility clamping and
+    drag-end position persistence (S4.3). ``state_path`` optionally
+    points at an isolated state file (tests); ``None`` uses the regular
+    ``<app_config_dir>/orb_state.json`` (ADR-007).
     """
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, state_path: Path | None = None) -> None:
         super().__init__(parent)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
@@ -46,13 +97,23 @@ class OrbWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(ORB_WINDOW_SIZE, ORB_WINDOW_SIZE)
 
+        self._state_path = state_path
+        self._drag_active = False
+        self._drag_offset = QPoint()
+        self._drag_start_global = QPoint()
+        self._drag_press_pos = QPoint()
+        #: Screen name of the last resolver result during a drag; only
+        #: written by move events, and a qualifying release always has
+        #: had at least one move (travel + position-change gates).
+        self._drag_screen = ""
+
     def paintEvent(self, event: QPaintEvent) -> None:
         """Draw the placeholder orb centered in the transparent window."""
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
             center = QPointF(ORB_WINDOW_SIZE / 2, ORB_WINDOW_SIZE / 2)
-            radius = (ORB_WINDOW_SIZE - 2 * _ORB_INSET) / 2
+            radius = (ORB_WINDOW_SIZE - _ORB_INSET) / 2
 
             # Soft sphere: light source upper-left, dark falloff to the
             # lower-right edge — static, no animation (S4.1 scope).
@@ -71,3 +132,77 @@ class OrbWindow(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 90))
             painter.drawEllipse(QPointF(center.x() - 8.0, center.y() - 10.0), 5.5, 4.0)
+
+    def _on_orb(self, pos: QPointF) -> bool:
+        """True when widget-local *pos* lies inside the painted circle."""
+        dx = pos.x() - ORB_WINDOW_SIZE / 2
+        dy = pos.y() - ORB_WINDOW_SIZE / 2
+        return dx * dx + dy * dy <= _ORB_HIT_RADIUS * _ORB_HIT_RADIUS
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Begin a left-button drag only when pressing the orb circle."""
+        if event.button() != Qt.MouseButton.LeftButton or not self._on_orb(event.position()):
+            event.ignore()
+            return
+        global_pos = event.globalPosition().toPoint()
+        # Cursor-to-window offset captured once: the window tracks the
+        # cursor by exactly this offset from now on (no jump on start).
+        self._drag_offset = global_pos - self.pos()
+        self._drag_start_global = global_pos
+        self._drag_press_pos = QPoint(self.pos())
+        self._drag_active = True
+        event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Follow the cursor while dragging, fully visible via the S3 resolver."""
+        if not self._drag_active or not (event.buttons() & Qt.MouseButton.LeftButton):
+            event.ignore()
+            return
+        candidate = event.globalPosition().toPoint() - self._drag_offset
+        screens = screens_from_qgui()
+        half = ORB_WINDOW_SIZE // 2
+        target = _screen_at(candidate.x() + half, candidate.y() + half, screens)
+        if target is None:
+            # Proposed center in a layout gap or off every screen: keep
+            # the screen currently under the window, else the first one.
+            target = (
+                _screen_at(self.pos().x() + half, self.pos().y() + half, screens) or screens[0]
+            )
+        # Reuse the S3 resolver unchanged: it clamps the point fully
+        # inside the target screen's work area (negative coordinates
+        # included) and reports the screen the orb actually rests on.
+        resolved = resolve_position(
+            OrbState(x=candidate.x(), y=candidate.y(), screen=target.name),
+            screens,
+            (self.width(), self.height()),
+        )
+        self.move(resolved.x, resolved.y)
+        self._drag_screen = resolved.screen
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """End the drag; persist the final position after a meaningful drag."""
+        if not self._drag_active or event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        self._drag_active = False
+        global_pos = event.globalPosition().toPoint()
+        travel = abs(global_pos.x() - self._drag_start_global.x()) + abs(
+            global_pos.y() - self._drag_start_global.y()
+        )
+        if travel < DRAG_THRESHOLD or self.pos() == self._drag_press_pos:
+            # Click or sub-threshold jitter: nothing to persist.
+            event.accept()
+            return
+        try:
+            final = self.pos()
+            save_state(
+                OrbState(x=final.x(), y=final.y(), screen=self._drag_screen),
+                self._state_path,
+            )
+            logger.debug(
+                "orb_position_saved", x=final.x(), y=final.y(), screen=self._drag_screen
+            )
+        except Exception as exc:  # persistence must never crash the UI
+            logger.warning("orb_position_save_failed", error=str(exc))
+        event.accept()
