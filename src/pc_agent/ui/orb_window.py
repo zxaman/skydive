@@ -236,6 +236,6 @@ class OrbWindow(QWidget):
                 OrbState(x=final.x(), y=final.y(), screen=screen),
                 self._state_path,
             )
-            logger.debug("orb_position_saved", x=final.x, y=final.y, screen=screen)
+            logger.debug("orb_position_saved", x=final.x(), y=final.y(), screen=screen)
         except Exception as exc:  # persistence must never crash the UI
             logger.warning("orb_position_save_failed", error=str(exc))
