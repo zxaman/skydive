@@ -1,4 +1,4 @@
-"""Floating orb window (Phase 2 — S4.1 foundation, S4.3 dragging).
+"""Floating orb window (Phase 2 — S4.1 foundation, S4.3 dragging, S4.5.1 clicks).
 
 A reusable, frameless, translucent, always-on-top 64x64 logical-pixel
 Qt window hosting a static circular placeholder orb:
@@ -11,6 +11,11 @@ Qt window hosting a static circular placeholder orb:
   position persistence on a meaningful drag end — release or an
   interrupted (buttonless) move, at most once per drag (fail-soft:
   persistence errors are logged, never crash the UI).
+- **Clicks (S4.5.1):** a release that did not qualify as a meaningful
+  drag toggles the contextual panel (:class:`~pc_agent.ui.orb_panel.
+  OrbPanel`, lazily created and owned here; Escape/drag/shutdown close
+  it). A meaningful drag never opens the panel and closes it instead.
+  The drag threshold and circle hit area are unchanged.
 
 Creates no ``QApplication`` / ``QGuiApplication`` and no event loop of
 its own: the component is independently constructible in any process
@@ -24,11 +29,13 @@ the window is exercised in an offscreen subprocess instead.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import structlog
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import (
     QBrush,
+    QCloseEvent,
     QColor,
     QMouseEvent,
     QPainter,
@@ -45,6 +52,9 @@ from pc_agent.ui.positioning import (
     save_state,
     screens_from_qgui,
 )
+
+if TYPE_CHECKING:
+    from pc_agent.ui.orb_panel import OrbPanel
 
 __all__ = ["DRAG_THRESHOLD", "ORB_WINDOW_SIZE", "OrbWindow"]
 
@@ -113,6 +123,9 @@ class OrbWindow(QWidget):
         #: written by move events, and a qualifying release always has
         #: had at least one move (travel + position-change gates).
         self._drag_screen = ""
+        #: Contextual panel (S4.5.1): lazily created on the first click,
+        #: reused for the window's lifetime, released by closeEvent.
+        self._panel: OrbPanel | None = None
 
     def paintEvent(self, event: QPaintEvent) -> None:
         """Draw the placeholder orb centered in the transparent window."""
@@ -169,7 +182,10 @@ class OrbWindow(QWidget):
             # The left button is no longer held (released outside the
             # window / interrupted drag): terminate exactly like a
             # left-button release — same threshold and persistence rules.
-            self._end_drag(event.globalPosition().toPoint())
+            if self._end_drag(event.globalPosition().toPoint()):
+                # An interrupted *drag* closes the panel; an interrupted
+                # press never toggles it (toggles are release-driven).
+                self._close_panel("drag")
             event.accept()
             return
         candidate = event.globalPosition().toPoint() - self._drag_offset
@@ -192,17 +208,36 @@ class OrbWindow(QWidget):
         )
         self.move(resolved.x, resolved.y)
         self._drag_screen = resolved.screen
+        # S4.5.1: once the drag is meaningful the panel closes at once;
+        # sub-threshold jitter leaves it alone so the eventual release
+        # still classifies as a click.
+        if self._panel is not None and self._panel.isVisible():
+            moved_global = event.globalPosition().toPoint()
+            travel = abs(moved_global.x() - self._drag_start_global.x()) + abs(
+                moved_global.y() - self._drag_start_global.y()
+            )
+            if travel >= DRAG_THRESHOLD and self.pos() != self._drag_press_pos:
+                self._close_panel("drag")
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        """End the drag on a left-button release (persists if meaningful)."""
+        """End the drag; classify the interaction (S4.5.1).
+
+        A meaningful drag closes the panel (and never opens one); a
+        release without meaningful movement is a *click* and toggles
+        the contextual panel. Either way the drag state ends consistent.
+        """
         if not self._drag_active or event.button() != Qt.MouseButton.LeftButton:
             event.ignore()
             return
-        self._end_drag(event.globalPosition().toPoint())
+        meaningful = self._end_drag(event.globalPosition().toPoint())
         event.accept()
+        if meaningful:
+            self._close_panel("drag")
+        else:
+            self._toggle_panel()
 
-    def _end_drag(self, global_pos: QPoint) -> None:
+    def _end_drag(self, global_pos: QPoint) -> bool:
         """Terminate the active drag: clear all state, persist if meaningful.
 
         Shared by the left-button release and by a move that arrives
@@ -212,13 +247,17 @@ class OrbWindow(QWidget):
         most once per drag. The meaningful-drag rules are identical for
         both paths: cursor travel >= ``DRAG_THRESHOLD`` AND a position
         change, otherwise nothing is written.
+
+        Returns whether the drag was meaningful (True iff persistence
+        was attempted) — the click-vs-drag signal for S4.5.1.
         """
         if not self._drag_active:
-            return
+            return False
         travel = abs(global_pos.x() - self._drag_start_global.x()) + abs(
             global_pos.y() - self._drag_start_global.y()
         )
         moved = self.pos() != self._drag_press_pos
+        meaningful = travel >= DRAG_THRESHOLD and moved
         screen = self._drag_screen
         # Clear every piece of drag state first: after this point the
         # drag can never re-enter or persist again (at-most-once).
@@ -227,9 +266,9 @@ class OrbWindow(QWidget):
         self._drag_start_global = QPoint()
         self._drag_press_pos = QPoint()
         self._drag_screen = ""
-        if travel < DRAG_THRESHOLD or not moved:
+        if not meaningful:
             # Click or sub-threshold jitter: nothing to persist.
-            return
+            return False
         try:
             final = self.pos()
             save_state(
@@ -239,3 +278,37 @@ class OrbWindow(QWidget):
             logger.debug("orb_position_saved", x=final.x(), y=final.y(), screen=screen)
         except Exception as exc:  # persistence must never crash the UI
             logger.warning("orb_position_save_failed", error=str(exc))
+        return True
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Release the contextual panel with the window (S4.5.1 teardown)."""
+        self._close_panel("shutdown")
+        self._panel = None
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # Contextual panel (S4.5.1) — ownership stays with the orb window;
+    # the panel widget itself lives in pc_agent.ui.orb_panel.
+    # ------------------------------------------------------------------
+
+    def _toggle_panel(self) -> None:
+        """Click semantics: open when hidden, close when visible."""
+        if self._panel is not None and self._panel.isVisible():
+            self._close_panel("toggle")
+        else:
+            self._open_panel()
+
+    def _open_panel(self) -> None:
+        # Lazy import: the panel module (Qt GUI) loads on first click;
+        # secondary processes never import this path at all.
+        from pc_agent.ui.orb_panel import OrbPanel
+
+        if self._panel is None:
+            self._panel = OrbPanel()
+        self._panel.open_relative_to(self.frameGeometry())
+
+    def _close_panel(self, reason: str) -> None:
+        """Idempotent dismissal — safe when no panel was ever opened."""
+        if self._panel is None or not self._panel.isVisible():
+            return
+        self._panel.hide_with_reason(reason)
