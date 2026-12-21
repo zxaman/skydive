@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 + S3 merged, S4.1 done) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0 + S1 + S2 + S3 + S4.1 merged, S4.2 done) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Sprint 2.1 — S4.1 awaiting review; next story per approved plan (S4: orb window) |
+| **Next** | Sprint 2.1 — S4.2 awaiting review; next story per approved plan |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
@@ -36,12 +36,17 @@ shutdown with clean teardown, and the orb position persistence + screen-boundary
 foundation (S3, ADR-007): versioned `orb_state.json` state file, logical-pixel
 coordinates, multi-monitor/DPI-safe clamped restore logic, and the floating orb
 window foundation (S4.1): a reusable frameless, translucent, always-on-top
-64×64 logical-pixel window with a static circular placeholder orb — a component
-only, not yet wired to the CLI (remaining S4 tasks pending approval).
+64×64 logical-pixel window with a static circular placeholder orb, and the
+position restoration adapter (S4.2): `restore_orb_position()` loads saved
+state (or the S3 default), resolves against the live screen topology using
+the window's actual dimensions, and moves the existing window — components
+only, not yet wired to the CLI (dragging/persistence-on-movement is S4.3,
+application lifecycle integration is S4.4; both pending approval).
 
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
-automation, orb interaction/dragging/persistence/tray (S4.2+; the S4.1 window component
-exists but is not launched from the CLI), voice.
+automation, orb dragging/persistence-on-movement/tray and CLI lifecycle wiring
+(S4.3/S4.4 — the S4.1 window and S4.2 restore adapter exist as components but are not
+launched from the CLI), voice.
 
 ## Architecture (summary)
 
