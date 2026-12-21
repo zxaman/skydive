@@ -8,7 +8,8 @@ Qt window hosting a static circular placeholder orb:
 - **Interaction (S4.3):** left-button dragging *inside the painted
   circle* with cursor-offset preservation (no jump), live
   full-visibility clamping through the existing S3 resolver, and
-  position persistence on a meaningful drag release only (fail-soft:
+  position persistence on a meaningful drag end — release or an
+  interrupted (buttonless) move, at most once per drag (fail-soft:
   persistence errors are logged, never crash the UI).
 
 Creates no ``QApplication`` / ``QGuiApplication`` and no event loop of
@@ -61,8 +62,10 @@ _ORB_INSET = 4
 #: release persists state. Clicks and sub-threshold jitter never write.
 DRAG_THRESHOLD = 4
 
-#: Hit area: the painted circle (window half-size minus the inset).
-_ORB_HIT_RADIUS = ORB_WINDOW_SIZE / 2 - _ORB_INSET
+#: Hit area: exactly the painted circle radius (S4.1 rendering — the
+#: inset applies to both sides of the diameter), so the interactive
+#: circle and the drawn circle can never drift apart.
+_ORB_HIT_RADIUS = (ORB_WINDOW_SIZE - 2 * _ORB_INSET) / 2
 
 
 def _screen_at(x: int, y: int, screens: list[ScreenMetrics]) -> ScreenMetrics | None:
@@ -96,6 +99,10 @@ class OrbWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(ORB_WINDOW_SIZE, ORB_WINDOW_SIZE)
+        # Deliver mouse moves even while no button is held: an active
+        # drag must observe buttonless moves to terminate cleanly
+        # (without tracking Qt drops them before mouseMoveEvent).
+        self.setMouseTracking(True)
 
         self._state_path = state_path
         self._drag_active = False
@@ -113,7 +120,7 @@ class OrbWindow(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
             center = QPointF(ORB_WINDOW_SIZE / 2, ORB_WINDOW_SIZE / 2)
-            radius = (ORB_WINDOW_SIZE - _ORB_INSET) / 2
+            radius = (ORB_WINDOW_SIZE - 2 * _ORB_INSET) / 2
 
             # Soft sphere: light source upper-left, dark falloff to the
             # lower-right edge — static, no animation (S4.1 scope).
@@ -154,9 +161,16 @@ class OrbWindow(QWidget):
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        """Follow the cursor while dragging, fully visible via the S3 resolver."""
-        if not self._drag_active or not (event.buttons() & Qt.MouseButton.LeftButton):
+        """Follow the cursor while dragging; a buttonless move ends the drag."""
+        if not self._drag_active:
             event.ignore()
+            return
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            # The left button is no longer held (released outside the
+            # window / interrupted drag): terminate exactly like a
+            # left-button release — same threshold and persistence rules.
+            self._end_drag(event.globalPosition().toPoint())
+            event.accept()
             return
         candidate = event.globalPosition().toPoint() - self._drag_offset
         screens = screens_from_qgui()
@@ -181,28 +195,47 @@ class OrbWindow(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        """End the drag; persist the final position after a meaningful drag."""
+        """End the drag on a left-button release (persists if meaningful)."""
         if not self._drag_active or event.button() != Qt.MouseButton.LeftButton:
             event.ignore()
             return
-        self._drag_active = False
-        global_pos = event.globalPosition().toPoint()
+        self._end_drag(event.globalPosition().toPoint())
+        event.accept()
+
+    def _end_drag(self, global_pos: QPoint) -> None:
+        """Terminate the active drag: clear all state, persist if meaningful.
+
+        Shared by the left-button release and by a move that arrives
+        without the left button held (interrupted drag). Idempotent: the
+        drag state is cleared *before* persisting, so a later release
+        event for the same drag is a no-op and persistence happens at
+        most once per drag. The meaningful-drag rules are identical for
+        both paths: cursor travel >= ``DRAG_THRESHOLD`` AND a position
+        change, otherwise nothing is written.
+        """
+        if not self._drag_active:
+            return
         travel = abs(global_pos.x() - self._drag_start_global.x()) + abs(
             global_pos.y() - self._drag_start_global.y()
         )
-        if travel < DRAG_THRESHOLD or self.pos() == self._drag_press_pos:
+        moved = self.pos() != self._drag_press_pos
+        screen = self._drag_screen
+        # Clear every piece of drag state first: after this point the
+        # drag can never re-enter or persist again (at-most-once).
+        self._drag_active = False
+        self._drag_offset = QPoint()
+        self._drag_start_global = QPoint()
+        self._drag_press_pos = QPoint()
+        self._drag_screen = ""
+        if travel < DRAG_THRESHOLD or not moved:
             # Click or sub-threshold jitter: nothing to persist.
-            event.accept()
             return
         try:
             final = self.pos()
             save_state(
-                OrbState(x=final.x(), y=final.y(), screen=self._drag_screen),
+                OrbState(x=final.x(), y=final.y(), screen=screen),
                 self._state_path,
             )
-            logger.debug(
-                "orb_position_saved", x=final.x(), y=final.y(), screen=self._drag_screen
-            )
+            logger.debug("orb_position_saved", x=final.x, y=final.y, screen=screen)
         except Exception as exc:  # persistence must never crash the UI
             logger.warning("orb_position_save_failed", error=str(exc))
-        event.accept()

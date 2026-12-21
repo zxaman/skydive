@@ -33,7 +33,13 @@ _HEADER = """
     from structlog.testing import capture_logs
 
     from pc_agent.ui.orb_positioning import restore_orb_position
-    from pc_agent.ui.orb_window import DRAG_THRESHOLD, OrbWindow, _screen_at
+    from pc_agent.ui.orb_window import (
+        DRAG_THRESHOLD,
+        ORB_WINDOW_SIZE,
+        OrbWindow,
+        _ORB_HIT_RADIUS,
+        _screen_at,
+    )
     from pc_agent.ui.positioning import (
         OrbState,
         ScreenMetrics,
@@ -461,3 +467,133 @@ def test_hit_area_is_the_painted_circle() -> None:
         print("HIT_OK")
     """
     _assert_ok(_run_offscreen(_script(body)), "HIT_OK")
+
+
+def test_rendered_radius_matches_s41_and_hit_area_aligned() -> None:
+    # Review finding 1: the S4.3 change must not alter the S4.1 visual
+    # rendering — painted circle radius stays exactly 28 logical pixels
+    # ((64 - 2 * 4) / 2, inset on both sides) — and the circle-only hit
+    # area must stay aligned with that painted circle.
+    body = """
+        assert ORB_WINDOW_SIZE == 64
+        assert _ORB_HIT_RADIUS == (ORB_WINDOW_SIZE - 2 * 4) / 2 == 28.0, (
+            f"hit radius {_ORB_HIT_RADIUS} must equal the S4.1 painted radius 28"
+        )
+
+        window = OrbWindow()
+        window.move(0, 0)
+        window.show()
+        app.processEvents()
+        image = window.grab().toImage()
+        assert image.width() == 64 and image.height() == 64
+
+        # painted circle center + transparent corners (S4.1 contract)
+        assert image.pixelColor(32, 32).alpha() > 0, "circle center must be painted"
+        assert image.pixelColor(1, 1).alpha() == 0, "corner must stay transparent"
+        assert image.pixelColor(63, 63).alpha() == 0, "corner must stay transparent"
+
+        # radius pin: with radius 28 + 1.5 px pen the center row's
+        # leftmost painted pixel sits at x ~= 3; the S4.3 regression to
+        # radius 30 would paint x ~= 1 (caught by the lower bound).
+        row = 31
+        leftmost = next(
+            (x for x in range(64) if image.pixelColor(x, row).alpha() > 0), None
+        )
+        rightmost = next(
+            (x for x in range(63, -1, -1) if image.pixelColor(x, row).alpha() > 0), None
+        )
+        assert leftmost is not None and leftmost in (2, 3, 4), (
+            f"leftmost painted pixel {leftmost}: S4.1 radius 28 expects ~3 "
+            "(radius 30 renders ~1)"
+        )
+        assert rightmost is not None and rightmost in (59, 60, 61), (
+            f"rightmost painted pixel {rightmost}: S4.1 radius 28 expects ~60"
+        )
+
+        # hit area aligned with the painted circle: outside first (dist
+        # 29 > r28 must neither drag nor persist — a drifted hit radius
+        # of 30 would start a drag here), then inside (dist 27 <= r28).
+        state = tmp / "radius.json"
+        probe = OrbWindow(state_path=state)
+        probe.move(100, 100)
+        probe.show()
+        app.processEvents()
+        _press(probe, 161, 132)  # local (61, 32): dist 29 > 28
+        _move(probe, 261, 132)
+        assert (probe.x(), probe.y()) == (100, 100), (
+            "outside the painted circle must not drag (hit radius drifted)"
+        )
+        _release(probe, 261, 132)
+        assert not state.exists(), "outside-circle interaction must not persist"
+
+        _press(probe, 159, 132)  # local (59, 32): dist 27 <= 28
+        _move(probe, 259, 132)
+        assert (probe.x(), probe.y()) == (200, 100), "inside the painted circle must drag"
+        _release(probe, 259, 132)
+        assert state.exists(), "a circle drag must persist"
+        print("RADIUS_OK")
+    """
+    _assert_ok(_run_offscreen(_script(body)), "RADIUS_OK")
+
+
+def test_drag_terminated_by_buttonless_move() -> None:
+    # Review finding 2: a move event without the left button held while
+    # a drag is active terminates the drag and clears all drag state,
+    # applying the same threshold + persistence rules as a release —
+    # with at-most-once persistence if a later release event arrives.
+    body = """
+        # (a) qualifying interruption: persists exactly once, state cleared
+        state = tmp / "interrupt.json"
+        window = OrbWindow(state_path=state)
+        window.move(100, 100)
+        window.show()
+        app.processEvents()
+        with capture_logs() as logs:
+            _press(window, 132, 132)  # offset (32, 32)
+            _move(window, 182, 172)  # normal drag -> window (150, 140)
+            assert (window.x(), window.y()) == (150, 140)
+            # interrupted: move arrives with NO buttons held
+            _move(window, 482, 372, buttons=Qt.MouseButton.NoButton)
+            assert (window.x(), window.y()) == (150, 140), (
+                "the terminating move must not reposition the orb"
+            )
+            assert window._drag_active is False, "drag state must be cleared"
+            assert window._drag_screen == "", "drag screen state must be cleared"
+            # a later left-button move must not resume the cleared drag
+            _move(window, 999, 999)
+            assert (window.x(), window.y()) == (150, 140), (
+                "a cleared drag must never resume"
+            )
+            saved = [e for e in logs if e.get("event") == "orb_position_saved"]
+            assert len(saved) == 1, f"expected one save, got {saved}"
+            # a subsequent release event must not persist a second time
+            _release(window, 482, 372)
+            saved_after = [e for e in logs if e.get("event") == "orb_position_saved"]
+            assert len(saved_after) == 1, (
+                f"release after interruption duplicated persistence: {saved_after}"
+            )
+        assert state.exists(), "a qualifying interrupted drag must persist"
+        data = json.loads(state.read_text(encoding="utf-8"))
+        assert data == {"version": 1, "x": 150, "y": 140, "screen": screen.name}, data
+        assert window._drag_active is False
+
+        # (b) sub-threshold interruption: same rules as a release — no write
+        state2 = tmp / "interrupt2.json"
+        window2 = OrbWindow(state_path=state2)
+        window2.move(100, 100)
+        window2.show()
+        app.processEvents()
+        with capture_logs() as logs2:
+            _press(window2, 132, 132)
+            _move(window2, 134, 132)  # travel 2 px (< DRAG_THRESHOLD)
+            _move(window2, 134, 132, buttons=Qt.MouseButton.NoButton)
+            assert window2._drag_active is False, "interrupted drag must clear state"
+            # late left release for the already-ended drag: ignored
+            _release(window2, 134, 132)
+        saved2 = [e for e in logs2 if e.get("event") == "orb_position_saved"]
+        assert saved2 == [], f"sub-threshold interruption must not persist: {saved2}"
+        assert not state2.exists(), "no state file may appear for an unmoved drag"
+        assert (window2.x(), window2.y()) == (102, 100)
+        print("INTERRUPT_OK")
+    """
+    _assert_ok(_run_offscreen(_script(body)), "INTERRUPT_OK")
