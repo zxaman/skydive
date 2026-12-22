@@ -198,6 +198,21 @@ def _ownership_tick(
         app.quit()
 
 
+def _pump_quit(state: dict[str, Any], app: QCoreApplication) -> None:
+    """Heartbeat callback: re-issue a quit requested before the loop ran.
+
+    A SIGTERM/SIGINT landing between handler installation and ``exec()``
+    runs the Python handler while ``in_exec`` is still false, so
+    ``QCoreApplication.quit()`` returns without doing anything and the
+    signal is consumed — the loop would never learn about it (observed
+    as an unstoppable primary under load). The heartbeat re-issues the
+    quit on its first tick inside the loop; once the loop is running a
+    plain ``quit()`` already works, so this is a no-op then.
+    """
+    if state.get("quit_requested"):
+        app.quit()
+
+
 def _install_signal_handlers(
     app: QCoreApplication, state: dict[str, Any]
 ) -> dict[int, Any]:
@@ -205,6 +220,10 @@ def _install_signal_handlers(
 
     def _quit(signum: int, _frame: object) -> None:
         state["reason"] = f"signal:{signum}"
+        # Remember the request: if this lands before exec() sets
+        # in_exec, QCoreApplication.quit() is a silent no-op and the
+        # signal is consumed — _pump_quit re-issues it inside the loop.
+        state["quit_requested"] = True
         app.quit()
 
     previous: dict[int, Any] = {}
@@ -430,10 +449,11 @@ def _run_primary(server: QLocalServer, name: str, mode: str) -> int:
 
     # Heartbeat: a regular Python callback is what lets pending OS signal
     # handlers (SIGINT/SIGTERM/SIGBREAK) execute inside the Qt loop
-    # (PySide6 does not pump Python signals on its own) - ADR-006.
+    # (PySide6 does not pump Python signals on its own) - ADR-006. The
+    # pump also re-issues a quit that was requested before exec() began.
     heartbeat = QTimer()
     heartbeat.setInterval(200)
-    heartbeat.timeout.connect(lambda: None)
+    heartbeat.timeout.connect(partial(_pump_quit, state, app))
     heartbeat.start()
     state["heartbeat"] = heartbeat
 

@@ -106,7 +106,8 @@ def _assert_ok(result: subprocess.CompletedProcess[str], marker: str) -> None:
 def test_click_opens_panel_without_moving_or_persisting() -> None:
     # Item 1: press+release == click — the panel opens below the orb,
     # the orb does not move, and no state file is written (a click is
-    # not a drag). The placeholder layout is present (no real controls).
+    # not a drag). The S4.5.3 UI foundation is present (sections, idle
+    # activity state — no real controls).
     body = """
         state = tmp / "click.json"
         window = OrbWindow(state_path=state)
@@ -130,9 +131,10 @@ def test_click_opens_panel_without_moving_or_persisting() -> None:
         assert scr.contains(frame), f"panel {frame} outside work area {scr}"
 
         from PySide6.QtWidgets import QLabel
-        placeholder = [l for l in panel.findChildren(QLabel)
-                       if "Placeholder" in l.text()]
-        assert placeholder, "placeholder layout labels must exist"
+        labels = {l.objectName(): l.text() for l in panel.findChildren(QLabel)}
+        assert labels.get("panelTitle") == "PC Agent", labels
+        assert labels.get("activityText") == "No task running.", labels
+        assert labels.get("sectionTitle"), "section titles must exist"
         print("CLICK_OPEN_OK")
     """
     _assert_ok(_run_offscreen(_script(body)), "CLICK_OPEN_OK")

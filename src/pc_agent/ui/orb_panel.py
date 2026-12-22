@@ -1,10 +1,20 @@
-"""Contextual panel foundation (Phase 2 — S4.5.1, ownership S4.5.2).
+"""Contextual panel UI foundation (Phase 2 — S4.5.3; ownership S4.5.2).
 
-A compact, frameless, always-on-top companion window to the floating
-orb: opened by clicking the orb, dismissed by clicking the orb again,
-pressing Escape, or dragging the orb. The panel is a *foundation only* —
-a minimal placeholder layout demonstrating open/close; real Pause /
-Resume / Stop / Mute / Settings controls belong to later tasks.
+A compact, dark, frameless, always-on-top companion window to the
+floating orb: opened by clicking the orb, dismissed by clicking the orb
+again, pressing Escape, the panel's close control, or dragging the orb.
+
+The panel is the first complete visual foundation of the contextual
+control centre (S4.5.3): a header (PC Agent identity indicator,
+operational status, compact close control), a *Current Activity*
+section with a truthful idle state and a reserved progress area, a
+*Main Controls* section (Pause / Resume / Microphone / Stop), and a
+*Preferences* section (Settings entry point). The agent execution and
+voice systems do not exist yet, so every control is presented as
+**disabled** and the microphone explicitly as **unavailable** — no
+control has a click handler and nothing pretends to operate. The status
+is a static "Idle": with no task runtime in the build, idle is the only
+truthful operational state. Real controls belong to later tasks.
 
 Window ownership (S4.5.2): the panel is constructed with its
 :class:`~pc_agent.ui.orb_window.OrbWindow` as parent and shown with
@@ -33,7 +43,16 @@ from __future__ import annotations
 import structlog
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPaintEvent, QPen
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from pc_agent.ui.orb_window import _screen_at
 from pc_agent.ui.positioning import ScreenMetrics, screens_from_qgui
@@ -42,12 +61,67 @@ __all__ = ["PANEL_GAP", "PANEL_SIZE", "OrbPanel", "place_panel"]
 
 logger = structlog.get_logger(__name__)
 
-#: Compact placeholder footprint (logical pixels) — a panel, not a
-#: dashboard (S4.5.1 scope).
-PANEL_SIZE = (200, 112)
+#: Compact control-centre footprint (logical pixels). Sized for the
+#: S4.5.3 sections at readable Windows scaling without covering a
+#: large portion of the desktop — a panel, not a dashboard.
+PANEL_SIZE = (240, 240)
 
 #: Gap between the orb edge and the panel edge (logical pixels).
 PANEL_GAP = 8
+
+#: Dark, modern stylesheet: rounded surfaces, subtle borders, clear
+#: hierarchy, indigo accents keeping the panel visually connected to
+#: the orb. Scoped to this window only (children of OrbPanel).
+_PANEL_STYLESHEET = """
+QLabel { background: transparent; }
+QLabel#panelTitle { color: #F9FAFB; font-size: 12px; font-weight: 600; }
+QLabel#panelStatus { color: #9CA3AF; font-size: 11px; }
+QLabel#sectionTitle { color: #9CA3AF; font-size: 11px; font-weight: 600; }
+QLabel#sectionCaption { color: #6B7280; font-size: 10px; }
+QLabel#activityText { color: #E5E7EB; font-size: 12px; }
+QFrame#identityDot {
+    background: #4F46E5;
+    border: 1px solid rgba(255, 255, 255, 70);
+    border-radius: 7px;
+}
+QPushButton {
+    background: #1F2937;
+    color: #E5E7EB;
+    border: 1px solid rgba(255, 255, 255, 26);
+    border-radius: 7px;
+    padding: 3px 8px;
+    font-size: 12px;
+}
+QPushButton:disabled {
+    background: #161E2B;
+    color: #6B7280;
+    border: 1px solid rgba(255, 255, 255, 12);
+}
+QPushButton#closeButton {
+    background: transparent;
+    color: #9CA3AF;
+    border: none;
+    border-radius: 9px;
+    padding: 0;
+    font-size: 14px;
+}
+QPushButton#closeButton:hover {
+    background: rgba(239, 68, 68, 90);
+    color: #FFFFFF;
+}
+QProgressBar#progressReserved {
+    background: #1F2937;
+    border: none;
+    border-radius: 2px;
+}
+QProgressBar#progressReserved::chunk {
+    background: #4F46E5;
+    border-radius: 2px;
+}
+QProgressBar#progressReserved:disabled {
+    background: #1F2937;
+}
+"""
 
 
 def place_panel(
@@ -82,12 +156,22 @@ def place_panel(
     return (x, y)
 
 
-class OrbPanel(QWidget):
-    """Compact frameless contextual panel with a placeholder layout.
+def _section_title(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("sectionTitle")
+    return label
 
-    Visually consistent with the orb: translucent background, indigo
-    fill, thin white border, rounded corners. ``Escape`` closes it;
-    the owner (the orb) toggles it and closes it on drag or shutdown.
+
+class OrbPanel(QWidget):
+    """Compact frameless contextual control centre (S4.5.3 foundation).
+
+    Dark, polished body drawn in ``paintEvent`` (rounded corners,
+    subtle border) with an indigo identity accent connecting it to the
+    orb. Sections: header (identity, status, close), Current Activity
+    (idle text + reserved progress), Main Controls (disabled Pause /
+    Resume / Microphone / Stop), Preferences (disabled Settings).
+    ``Escape`` and the close control dismiss it; the owner (the orb)
+    toggles it and closes it on drag or shutdown.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -103,30 +187,116 @@ class OrbPanel(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(*PANEL_SIZE)
+        self.setObjectName("orbPanel")
+        self.setStyleSheet(_PANEL_STYLESHEET)
         # Focusable so the window receives key events (Escape) after
         # the orb shows and activates it.
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-        title = QLabel("Contextual panel")
-        title.setStyleSheet("color: #FFFFFF; font-weight: bold; background: transparent;")
-        hint = QLabel("Placeholder — controls arrive in a later task.")
-        hint.setStyleSheet("color: #E0E7FF; background: transparent;")
-        hint.setWordWrap(True)
+        # --- Header: identity indicator, name, status, close control --
+        indicator = QFrame()
+        indicator.setObjectName("identityDot")
+        indicator.setFixedSize(14, 14)
+        title = QLabel("PC Agent")
+        title.setObjectName("panelTitle")
+        # Operational status. No agent/voice runtime exists in this
+        # build, so "Idle" is the only truthful state — never a
+        # fabricated task/execution status (S4.5.3: no fake states).
+        self._status = QLabel("Idle")
+        self._status.setObjectName("panelStatus")
+        # U+00D7 multiplication sign as the close glyph (escaped so the
+        # source stays unambiguous-ASCII clean).
+        close_button = QPushButton("\u00d7")
+        close_button.setObjectName("closeButton")
+        close_button.setFixedSize(18, 18)
+        close_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Real behaviour only: closing the panel is implemented (the
+        # S4.5.1 dismissal contract), so this handler is genuine.
+        close_button.clicked.connect(lambda: self.hide_with_reason("close_button"))
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        header.addWidget(indicator)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self._status)
+        header.addWidget(close_button)
+
+        # --- Current activity: truthful idle + reserved progress ------
+        activity_title = _section_title("Current Activity")
+        self._activity = QLabel("No task running.")
+        self._activity.setObjectName("activityText")
+        # Reserved area for future progress information: an empty,
+        # disabled bar (value 0) — it displays nothing now and cannot
+        # fabricate progress (S4.5.3: no fake execution states).
+        self._progress = QProgressBar()
+        self._progress.setObjectName("progressReserved")
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._progress.setTextVisible(False)
+        self._progress.setFixedHeight(5)
+        self._progress.setEnabled(False)
+
+        # --- Main controls: present, visibly disabled, no handlers ----
+        controls_title = _section_title("Main Controls")
+        controls_caption = QLabel("Not implemented in this build — controls are disabled.")
+        controls_caption.setObjectName("sectionCaption")
+        controls_caption.setWordWrap(True)
+
+        # Deliberately NO clicked connections: the execution and voice
+        # systems do not exist, so these buttons must not pretend to
+        # work and must not trigger fake state transitions.
+        self._pause = QPushButton("Pause")
+        self._pause.setObjectName("btnPause")
+        self._resume = QPushButton("Resume")
+        self._resume.setObjectName("btnResume")
+        # Explicitly unavailable (voice is a different missing system
+        # than execution) — the label carries the state honestly.
+        self._microphone = QPushButton("Mic (unavailable)")
+        self._microphone.setObjectName("btnMicrophone")
+        self._stop = QPushButton("Stop")
+        self._stop.setObjectName("btnStop")
+        for button in (self._pause, self._resume, self._microphone, self._stop):
+            button.setEnabled(False)
+            button.setFixedHeight(24)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(6)
+        grid.addWidget(self._pause, 0, 0)
+        grid.addWidget(self._resume, 0, 1)
+        grid.addWidget(self._microphone, 1, 0)
+        grid.addWidget(self._stop, 1, 1)
+
+        # --- Preferences: settings entry point, ready for a later task
+        preferences_title = _section_title("Preferences")
+        self._settings = QPushButton("Settings")
+        self._settings.setObjectName("btnSettings")
+        self._settings.setEnabled(False)
+        self._settings.setFixedHeight(24)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(6)
-        layout.addWidget(title)
-        layout.addWidget(hint)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+        layout.addLayout(header)
+        layout.addWidget(activity_title)
+        layout.addWidget(self._activity)
+        layout.addWidget(self._progress)
+        layout.addWidget(controls_title)
+        layout.addWidget(controls_caption)
+        layout.addLayout(grid)
+        layout.addWidget(preferences_title)
+        layout.addWidget(self._settings)
         layout.addStretch(1)
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        """Draw the rounded indigo panel body (orb-consistent palette)."""
+        """Draw the rounded dark panel body (orb-consistent accents)."""
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             rect = self.rect()
-            painter.setPen(QPen(QColor(255, 255, 255, 70), 1.5))
-            painter.setBrush(QColor("#4F46E5"))
+            painter.setPen(QPen(QColor(255, 255, 255, 40), 1.5))
+            painter.setBrush(QColor("#111827"))
             painter.drawRoundedRect(
                 rect.x() + 1,
                 rect.y() + 1,
