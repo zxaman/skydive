@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1, S4.2, S4.3 and S4.4 merged; S4.5.1 + S4.5.2 complete, PR #13 open — Windows verification pending) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1–S4.4 and S4.5.1 + S4.5.2 merged; S4.5.3 complete, PR #14 open — Windows verification pending) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Independent review + Windows 11 verification of PR #13 (S4.5.1 orb click detection & contextual panel foundation; S4.5.2 panel window ownership — single taskbar/Alt+Tab entry) |
+| **Next** | Independent review + Windows 11 verification of PR #14 (S4.5.3 contextual panel UI foundation + signal-shutdown defect fix) |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
@@ -48,17 +48,24 @@ integration (S4.4): the primary `pc-agent --orb` creates exactly one orb
 window, restores its saved position before the first display, shows it at
 startup, raises the same window on every `show_orb` IPC request, and
 closes it during shutdown — secondary processes stay GUI-free, and
-click detection with the contextual panel foundation (S4.5.1): a left
-click on the orb (no drag movement) toggles a compact frameless
-placeholder panel anchored beside the orb — Escape closes it, a drag
-closes it and keeps the S4.3 persistence guarantees, and one panel
-instance is reused for the window's lifetime — as an owned Qt tool
-window of the orb (S4.5.2), so Windows shows a single PC Agent
-taskbar entry and no separate Alt+Tab application for the panel.
+click detection with the contextual panel (S4.5.1): a left click on
+the orb (no drag movement) toggles a compact frameless panel anchored
+beside the orb — Escape or the panel's close control dismisses it, a
+drag closes it and keeps the S4.3 persistence guarantees, and one
+panel instance is reused for the window's lifetime — as an owned Qt
+tool window of the orb (S4.5.2), so Windows shows a single PC Agent
+taskbar entry and no separate Alt+Tab application for the panel. The
+panel UI foundation (S4.5.3) structures that panel into a dark,
+compact control centre: header (PC Agent identity, idle status,
+close), Current Activity (truthful "No task running" idle state with
+a reserved progress area), Main Controls (Pause / Resume / Microphone
+/ Stop — visible but disabled, the microphone explicitly unavailable)
+and a Preferences entry point (Settings — disabled); no control has a
+handler and nothing pretends to operate.
 
 **Explicitly not yet implemented (by design):** AI agent, LLM providers, mouse/keyboard
-automation, tray, voice, real in-panel controls (Pause/Resume/Stop/Mute/Settings —
-the S4.5.1 panel is placeholder-only).
+automation, tray, voice, functioning in-panel controls (Pause/Resume/Stop/Mute/Settings
+are shown as disabled placeholders — the execution and voice systems do not exist yet).
 
 ## Architecture (summary)
 
