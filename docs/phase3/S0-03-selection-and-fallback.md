@@ -1,0 +1,127 @@
+# S0-03 — Provider selection and fallback specification
+
+**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D6/D7/D10.
+**[FACT]** = repository evidence · **[REC]** = proposal.
+
+## 1. Candidate pipeline
+
+```
+saved connections
+  → resolved (registry, S0-01 §4)        # quarantine removed
+  → enabled                              # user toggle
+  → billing-eligible (S0-04 hard gates)  # consent + fresh free claim
+  → capability-satisfying (S0-02 §6)     # required ⊆ effective
+  → scored / ordered                     # mode-specific (§2, §3)
+  → failover attempts (§4)
+  → pre-send egress assert (S0-04 P4)    # last preventive line
+  → SafeHTTPTransport dispatch (S0-05)
+```
+
+Hard gates run **before** scoring in both modes; the failover engine never
+sees a candidate that failed a gate (structural: you cannot fall back to
+what is not in the list).
+
+## 2. Mode A — user-defined priority (default)
+
+- Order: `connection.priority` ascending, then explicit model order within a
+  connection, then `model_id` (deterministic tie-break).
+- Pure function of config — no runtime state influences ordering.
+- Failover walks the ordered list; never skips a healthy higher-priority
+  candidate for a lower one without a classified failure (§4).
+
+## 3. Mode B — automatic selection
+
+Score (deterministic given inputs; jitter exists only in backoff, never in
+ordering):
+
+1. **Hard filters** (§1) — capability, billing, quarantine, enabled.
+2. **Health** — recent per-candidate success/failure; circuit-break after N
+   consecutive failures (cooldown, then half-open probe).
+3. **Freshness** — pricing claim and discovery TTLs (stale → already
+   filtered out at hard gates).
+4. **Priority tie-break** — lower `priority` wins.
+5. **Latency EWMA** (later sprints, optional weight) — informational until
+   S5 telemetry exists.
+
+`auto` never bypasses a hard gate; switching modes changes only ordering
+after the gates.
+
+## 4. Failover state machine
+
+Per request, within `FailoverConfig` budgets (`max_attempts`,
+`retry_budget_s`, jittered exponential backoff from `backoff_base_s`):
+
+| Classified outcome | Action | Refutes capability? |
+|---|---|---|
+| Success | commit response, finish | — |
+| `RateLimitError` (429, transient) | backoff, retry same; budget exhausted → advance | No |
+| `QuotaExceededError` (free-tier exhausted) | cool down connection until reset, advance | No |
+| `ServerError` (5xx/529) | bounded retry-same, then advance | No |
+| `TimeoutError` / `TransportError` | retry-same (connect) / discard staging, retry or advance (read) | No |
+| `UnsupportedCapabilityError` (gated, S0-02 §5) | suspect/refute, advance | **Yes — only class** |
+| `AuthError` (401/403) | circuit-break connection, advance to other accounts | No |
+| `CredentialMissingError` | connection → `credential_missing`, advance (S0-06) | No |
+| `InvalidRequestError` / `ContextTooLargeError` | advance if window-dependent; else surface | No |
+| `PaidFeatureDisabledError` / `CreditSpendDisabledError` | **abort** — never advance to a higher-consent candidate | — |
+| `NoCandidateError` | abort with explicit "no eligible candidate" | — |
+| Budget exhausted / all candidates failed | abort with attempt ledger attached | — |
+
+**Abort vs advance invariant [REC]:** consent-related failures are aborts;
+capability/money state never "recovers" by spending. Telemetry event per
+transition: `provider_attempt`, `provider_failover`, `provider_exhausted`
+(connection_id, model_id, attempt, error_kind — never prompt content).
+
+## 5. Request continuity (Phase 3 scope)
+
+Full contract: [S0-07](S0-07-requestcheckpoint-boundary.md). Rules the
+failover engine must honor:
+
+- **Atomic commit:** an assistant turn (including all tool calls) enters
+  committed context only after `finish_reason` arrives and the response
+  validates.
+- **Staged deltas are never visible** to callers; failure discards staging
+  wholesale; the retry rebuilds the request from committed context —
+  byte-identical across attempts (hash-equality property test).
+- **No prefix-resume across providers:** 80 % of a dead stream is discarded,
+  not continued (tokenizer/continuation mismatch would corrupt context).
+- **Partial tool calls:** assembled per index in staging; committed only with
+  `finish_reason=tool_calls`. Mid-stream death discards the entire
+  assistant turn, including its text prefix.
+- **`outcome_unknown`:** after-send timeouts set
+  `TimeoutError(outcome_unknown=True)`. Harmless for stateless chat retries;
+  the flag is the hand-off that lets Phase 4 apply replay policy once tool
+  execution has side effects (duplicate *actions* are Phase 4's problem —
+  S0-07 §5).
+
+## 6. Failure scenarios (spec)
+
+1. Only paid candidates remain → abort (`PaidFeatureDisabledError`), task
+   surfaces "no free candidate".
+2. First candidate rate-limits mid-task → backoff/advance; committed context
+   unchanged; single committed message per successful turn (property).
+3. Stream dies at 80 % → discard, full regenerate on next candidate.
+4. Provider processed, client timed out → `outcome_unknown=True` surfaced,
+   retry safe for chat, flagged for Phase 4.
+5. All candidates exhausted → abort with ledger; no partial commit.
+6. Circuit-open candidate recovers → half-open probe on next request cycle.
+
+## 7. Test cases (spec)
+
+- Property: candidate set under `free_only` contains zero
+  paid/unknown/credit entries (S0-04 P3).
+- Priority ordering deterministic across 100 runs; auto mode stable given
+  fixed health/latency inputs.
+- Failover matrix: one fixture per taxonomy row → assert action
+  (retry/advance/circuit/abort) and refutation flag.
+- Context integrity: hash(committed) identical across all attempts; N
+  injected failures → exactly 1 committed message.
+- Mutation: remove consent filter → failover-to-paid test fails; remove
+  staging discard → partial-commit test fails.
+- `outcome_unknown` set only for after-send timeouts (before-send → False).
+
+## 8. Sprint placement
+
+Checkpoint types: **S1**. Transport-level timeout classification
+(`outcome_unknown`): **S2**. Selection modes + candidate pipeline: **S4**.
+Failover engine + continuity properties + circuits: **S5**. Rules recorded
+here: **S0**.
