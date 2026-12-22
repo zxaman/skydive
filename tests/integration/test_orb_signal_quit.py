@@ -11,6 +11,11 @@ tick inside the loop (``_pump_quit``). This test deterministically
 reproduces the pre-exec signal window in an offscreen subprocess and
 asserts the loop still exits with the signal's reason — with a sentinel
 safety exit so a regression fails fast instead of hanging the suite.
+
+Signal delivery is platform-native: ``os.kill`` self-signals on POSIX;
+on Windows ``os.kill`` would ``TerminateProcess`` the child (exit code
+== signal number, handlers never run), so the registered handler is
+invoked via ``signal.raise_signal`` instead.
 """
 
 from __future__ import annotations
@@ -45,6 +50,7 @@ def test_sigterm_before_event_loop_still_shuts_down() -> None:
         f"""
         import os
         import signal
+        import sys
         import time
         from functools import partial
 
@@ -73,7 +79,16 @@ def test_sigterm_before_event_loop_still_shuts_down() -> None:
         # Deliver SIGTERM while OUTSIDE the loop: the handler runs at
         # the next bytecode, quit() no-ops (in_exec false), the signal
         # is consumed — exactly the production race window.
-        os.kill(os.getpid(), signal.SIGTERM)
+        if sys.platform == "win32":
+            # os.kill(pid, SIGTERM) is TerminateProcess on Windows
+            # (CPython posixmodule.c os_kill_impl): it hard-kills the
+            # process with exit code == the signal number and handlers
+            # never run. raise_signal() goes through CRT raise() and
+            # PyErr_CheckSignals(), invoking the handler registered
+            # above synchronously — the same pre-exec state under test.
+            signal.raise_signal(signal.SIGTERM)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
         deadline = time.monotonic() + 2.0
         while not state.get("quit_requested") and time.monotonic() < deadline:
             QCoreApplication.processEvents()
@@ -127,7 +142,15 @@ def test_sigint_before_event_loop_also_recovered() -> None:
         # Deliver SIGINT while OUTSIDE the loop to our installed handler
         # (same pre-exec window as the SIGTERM test).
         import os
-        os.kill(os.getpid(), signal.SIGINT)
+        import sys
+
+        if sys.platform == "win32":
+            # See the SIGTERM test: os.kill() would TerminateProcess
+            # this child on Windows; raise_signal() runs the handler
+            # registered above instead.
+            signal.raise_signal(signal.SIGINT)
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
 
         deadline = time.monotonic() + 2.0
         while not state.get("quit_requested") and time.monotonic() < deadline:
