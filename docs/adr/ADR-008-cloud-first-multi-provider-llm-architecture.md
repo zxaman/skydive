@@ -1,0 +1,155 @@
+# ADR-008: Cloud-first multi-provider LLM architecture
+
+- **Status:** Proposed — **not accepted** (S0 is documentation only; approval is a separate, explicit step)
+- **Date:** 2026-12-19
+- **Phase:** 3 — LLM Integration · Sprint 3.0 · task S0
+- **Extends:** ADR-002 (configuration & logging), ADR-003 (repository layout & dependency policy), ADR-006 (single-instance & lifecycle)
+
+## Context
+
+Phase 3 introduces LLM integration. The architecture direction was fixed by the
+product owner and refined through three independent review rounds during S0:
+
+1. Round 1 — read-only repository assessment (existing structure, reuse points).
+2. Round 2 — independent architecture challenge (extensibility, free-only,
+   capabilities, failover, API compatibility, credential security).
+3. Round 3 — final security & reliability review (custom-endpoint transport,
+   preventive vs detective billing controls, error classification).
+
+This ADR records the decisions that survived review. **No implementation has
+started**; S0 produces documentation only.
+
+Repository facts that shape the design (evidence, not proposals):
+
+- `src/pc_agent/providers/` exists as a placeholder package (single-line
+  docstring). Its current docstring names "Ollama, Nemotron-compatible, cloud"
+  and is **stale relative to these decisions** (cloud-first, no Ollama); it is
+  to be corrected at S1 start, not during S0.
+- `pyproject.toml` runtime dependencies are `pydantic>=2.7,<3`,
+  `pydantic-settings>=2.5,<3`, `structlog>=24,<27`,
+  `PySide6-Essentials>=6.7,<7`. No HTTP or LLM library exists anywhere in the
+  repository (verified by search at S0).
+- The configuration framework (`src/pc_agent/config/settings.py`) already
+  provides nested pydantic models, `PC_AGENT_*` environment overrides, a JSON
+  file source, strict validation (`extra="forbid"`) and atomic save — Phase 3
+  extends it without new machinery.
+- The strict-schema persistence precedent is `OrbState`
+  (`src/pc_agent/ui/positioning.py`: `ConfigDict(strict=True, extra="forbid")`,
+  versioned, fail-soft load).
+- The Windows ctypes precedent for native APIs is
+  `src/pc_agent/ui/single_instance.py` (advapi32 `OpenProcessToken` /
+  `GetTokenInformation`, named mutexes) — the pattern reused for Credential
+  Manager.
+- `structlog` processor chain in `src/pc_agent/logging_setup.py` includes
+  `format_exc_info`; secret redaction must be inserted **ahead** of it.
+- Dependency policy: ADR-003 — base runtime stays lean; phase-specific
+  dependencies are added in the phase that needs them, with upper bounds.
+
+## Decisions
+
+**D1 — Cloud-first AI; no local LLM.** No local model downloads, no Ollama
+dependency, no local inference runtime. Providers are remote APIs.
+
+**D2 — Users supply their own API keys.** PC Agent never provisions, resells,
+or embeds credentials. First-run experience is "bring your own key".
+
+**D3 — Multiple provider connections and model configurations.** Unlimited
+saved connections; multiple accounts per provider (one connection per
+account); multiple models per connection; stable opaque connection IDs.
+Selection operates on `(connection_id, model_id)` candidates.
+
+**D4 — Initial adapters: OpenAI, Gemini, Groq, OpenRouter.** All four ship in
+Phase 3. OpenAI, Groq and OpenRouter share an OpenAI-compatible core with
+per-provider profiles; Gemini uses its native API through the same adapter ABC.
+
+**D5 — Extensible adapter registry and custom OpenAI-compatible endpoints.**
+Adapters resolve through an `AdapterRegistry` (`kind` is a registry key, not a
+closed `Literal` in the persistence schema). A generic `openai-compat` kind
+supports user-supplied base URLs under the transport policy of
+[S0-05](../phase3/S0-05-safe-http-transport-security.md). Unknown kinds are
+quarantined item-scoped (fail closed for that connection; the application is
+not bricked). Future providers require no change to the selection/failover
+engine or to any "LLMManager" — registration plus a profile or adapter class.
+**Custom-endpoint gate:** the `openai-compat` kind is config-expressible but
+remains **disabled at enable-time until IP pinning ships**
+([S0-05 §3](../phase3/S0-05-safe-http-transport-security.md)).
+
+**D6 — Two selection modes.** (a) User-defined provider/model priority;
+(b) automatic selection by capability match, billing eligibility, health and
+priority tie-break. Both modes pass the same hard gates (billing, capability,
+quarantine) before scoring.
+
+**D7 — Strict free-only default with no silent paid fallback.** Every
+connection carries `billing_consent: free_only | allow_credits | allow_paid`,
+default `free_only`. `free_only` eligibility requires **reliable evidence
+that the selected request cannot incur a paid charge** — model pricing
+metadata alone is insufficient, and a user-attested cap is not independent
+verification. Pricing is fail-closed: unknown, stale, unverifiable or
+unreportable ⇒ denied (connection blocked). Paid or credit-consuming
+candidates are excluded *before* scoring, and a pre-send egress assert is
+the last line of defense. Failover to a higher-consent candidate is an
+abort, never an automatic step-up. An `outcome_unknown` result **halts the
+entire logical request** — no automatic same-provider retry and no
+automatic cross-provider failover
+([S0-03](../phase3/S0-03-selection-and-fallback.md),
+[S0-07](../phase3/S0-07-requestcheckpoint-boundary.md)). Preventive controls
+are strictly separated from detective (post-response) controls — see
+[S0-04](../phase3/S0-04-free-only-billing-threat-model.md).
+
+**D8 — Per-model capability detection.** Capability records are keyed by
+`(connection, model)` — never inherited from the provider kind. Effective set
+= declared ∪ discovered − observed-refuted. Refutation requires four
+conditions (4xx status, allowlist evidence, capability actually exercised,
+double confirmation) and is TTL-bound with re-probe — see
+[S0-02](../phase3/S0-02-capability-registry.md).
+
+**D9 — Local desktop perception and action systems stay separate.** Screen
+capture, microphone, mouse and keyboard remain future local components
+(Phases 5–8). LLM providers never control Windows directly; they return
+structured text/tool-calls that the future orchestrator interprets. Phase 3
+implements **no** desktop task execution.
+
+**D10 — Phase 3 boundary.** Phase 3 delivers provider configuration, credential
+storage, adapter transport, capability registry, selection and failover with
+request-level continuity only ([S0-07](../phase3/S0-07-requestcheckpoint-boundary.md)).
+Task-level continuity (actions, verified checkpoints, duplicate-action
+prevention) belongs to Phases 4+ and is out of scope here.
+
+## Consequences
+
+### Positive
+
+- Provider layer is data-driven and open for growth without core changes.
+- The free-only guarantee is structural (multiple independent preventive
+  gates), not best-effort.
+- Capability routing prevents wrong-modality selections and self-heals via
+  refutation with TTL.
+- Secrets never enter config files, logs or exports by construction.
+- Existing stack unchanged except one new bounded runtime dependency
+  (`httpx`), added per ADR-003 addendum at S1.
+
+### Negative / accepted risks
+
+- Fail-closed pricing blocks new/unverified models until attested or
+  discovered — deliberate friction.
+- Custom endpoints expand the transport attack surface; mitigated by
+  [S0-05](../phase3/S0-05-safe-http-transport-security.md) with residual
+  TOCTOU documented (optional IP pinning deferred as hardening).
+- Hand-rolled wire code (no provider SDKs) means we own protocol drift;
+  bounded by per-profile mock-transport contract suites
+  ([S0-10](../phase3/S0-10-verification-strategy.md)).
+- `cost_visibility: none` providers cannot be tripwired after the fact;
+  they require stronger preventive evidence (S0-04).
+
+### Non-goals for Phase 3
+
+Ollama/local models · tool execution · permission/audit UI · SQLite
+persistence · asyncio · `verify=False` TLS escape hatch · entry-point plugin
+loading · prefix-resume of partial streams · any desktop task execution.
+
+## References
+
+- [docs/phase3/README.md](../../phase3/README.md) — S0 document index
+- S0-01 … S0-10 specifications in `docs/phase3/`
+- Review provenance: three S0 architecture review rounds (assessment,
+  challenge, security/reliability), all read-only; this ADR is their synthesis
