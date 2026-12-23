@@ -57,18 +57,24 @@ Per request, within `FailoverConfig` budgets (`max_attempts`,
 | `RateLimitError` (429, transient) | backoff, retry same; budget exhausted → advance | No |
 | `QuotaExceededError` (free-tier exhausted) | cool down connection until reset, advance | No |
 | `ServerError` (5xx/529) | bounded retry-same, then advance | No |
-| `TimeoutError` / `TransportError` | retry-same (connect) / discard staging, retry or advance (read) | No |
+| `TimeoutError`, non-delivery **proven** (pre-send/connect phase) | retry-same; **free-only eligibility re-evaluated first** | No |
+| `outcome_unknown` (after-send timeout or any delivery-not-proven failure) | **HALT the entire logical request** — no same-provider retry, **no cross-provider failover** | No |
 | `UnsupportedCapabilityError` (gated, S0-02 §5) | suspect/refute, advance | **Yes — only class** |
 | `AuthError` (401/403) | circuit-break connection, advance to other accounts | No |
-| `CredentialMissingError` | connection → `credential_missing`, advance (S0-06) | No |
+| `CredentialNotFoundError` | connection → `credential_missing`, advance (S0-06) | No |
+| `CredentialReadError` (transient store read failure) | backoff retry same connection; **not** marked missing | No |
 | `InvalidRequestError` / `ContextTooLargeError` | advance if window-dependent; else surface | No |
 | `PaidFeatureDisabledError` / `CreditSpendDisabledError` | **abort** — never advance to a higher-consent candidate | — |
 | `NoCandidateError` | abort with explicit "no eligible candidate" | — |
 | Budget exhausted / all candidates failed | abort with attempt ledger attached | — |
 
-**Abort vs advance invariant [REC]:** consent-related failures are aborts;
-capability/money state never "recovers" by spending. Telemetry event per
-transition: `provider_attempt`, `provider_failover`, `provider_exhausted`
+**Abort / halt vs advance invariant [REC]:** consent-related failures are
+*aborts*; uncertain outcomes are *halts* (both non-advance categories);
+capability/money state never "recovers" by spending, and an uncertain
+logical request never "recovers" by silently re-sending elsewhere. Every
+permitted attempt re-evaluates free-only billing eligibility (S0-04).
+Telemetry event per transition: `provider_attempt`, `provider_failover`,
+`provider_exhausted`, `provider_halted_uncertain`
 (connection_id, model_id, attempt, error_kind — never prompt content).
 
 ## 5. Request continuity (Phase 3 scope)
@@ -87,11 +93,17 @@ failover engine must honor:
 - **Partial tool calls:** assembled per index in staging; committed only with
   `finish_reason=tool_calls`. Mid-stream death discards the entire
   assistant turn, including its text prefix.
-- **`outcome_unknown`:** after-send timeouts set
-  `TimeoutError(outcome_unknown=True)`. Harmless for stateless chat retries;
-  the flag is the hand-off that lets Phase 4 apply replay policy once tool
-  execution has side effects (duplicate *actions* are Phase 4's problem —
-  S0-07 §5).
+- **`outcome_unknown` halts the whole logical request:** after-send timeouts
+  (or any failure where non-delivery is not proven) set
+  `TimeoutError(outcome_unknown=True)`. On that flag the engine stops —
+  **no automatic same-provider retry and no automatic cross-provider
+  failover**: switching providers re-sends the same logical request and may
+  cause duplicate billing (S0-07 §3 is the single source of truth). Resume
+  only when non-delivery is proven or a verified provider idempotency
+  mechanism makes replay safe; **free-only eligibility is re-evaluated
+  before every permitted attempt**; caller consent never silently overrides
+  `free_only`. Duplicate *physical actions* remain Phase 4's problem
+  (S0-07 §5).
 
 ## 6. Failure scenarios (spec)
 
@@ -100,8 +112,9 @@ failover engine must honor:
 2. First candidate rate-limits mid-task → backoff/advance; committed context
    unchanged; single committed message per successful turn (property).
 3. Stream dies at 80 % → discard, full regenerate on next candidate.
-4. Provider processed, client timed out → `outcome_unknown=True` surfaced,
-   retry safe for chat, flagged for Phase 4.
+4. Provider processed, client timed out → `outcome_unknown=True` → **whole
+   logical request halted** (no retry, no cross-provider failover), surfaced
+   with duplicate-request/billing disclosure; resume only per S0-07 §3.
 5. All candidates exhausted → abort with ledger; no partial commit.
 6. Circuit-open candidate recovers → half-open probe on next request cycle.
 

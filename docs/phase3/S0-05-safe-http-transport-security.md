@@ -10,6 +10,10 @@ One transport boundary every adapter call passes through. No adapter may
 construct its own HTTP client — enforcement by code structure (adapters
 receive a bound transport from the connection context), verified by tests.
 
+This transport **mitigates** the threats enumerated below; it is **not**
+described as a complete defense — the DNS-rebinding validation-to-dial
+TOCTOU remains **unresolved** until pinning ships (§3).
+
 ## 2. Transport rules
 
 **R1 — Redirects always disabled.** `httpx.Client(follow_redirects=False)`
@@ -48,6 +52,8 @@ metadata `169.254.169.254`), IPv6 ULA/`::1`, IPv4-mapped forms, `0.0.0.0`,
 multicast/reserved — **and non-canonical host encodings**
 (`2130706433`, `0x7f000001`, `0177.0.0.1` must be normalized before
 classification). Private/loopback refused unless `allow_private_network=True`.
+R5 mitigates SSRF-class exposure but does **not** by itself eliminate DNS
+rebinding — see §3 (TOCTOU) and the pinning gate.
 
 **R6 — Privilege flags never travel.** `allow_insecure_http` and
 `allow_private_network` are stripped to `False` on any config import; they
@@ -59,32 +65,47 @@ connection; imported configs containing custom endpoints trigger a listing
 interstitial ("data and keys for these connections go to: …"); first dispatch
 from a custom connection emits `custom_endpoint_first_use(host)`.
 
-## 3. DNS rebinding and the IP-pinning decision
+## 3. DNS rebinding, the TOCTOU risk and the IP-pinning decision
 
-**Threat:** validation-time resolution returns a public IP while
-connect-time resolution (or a later request) returns `127.0.0.1`/private —
-or the reverse, steering traffic through an attacker-controlled name that
-resolves in stages (DNS rebinding), or directly configuring an internal
-target (SSRF-class probing with readable responses).
+**Threat — DNS rebinding:** an attacker-controlled or compromised name
+resolves differently at different moments, steering the client between
+public and private targets.
+
+**TOCTOU (validation-to-connection) — explicitly unresolved [REC]:** there
+are **three points** where resolution can be observed — (1) config-save
+validation, (2) connect-time check (R5), (3) the actual dial — and a
+rebinding attacker can answer differently at each step. R5's connect-time
+classification narrows the window but a gap remains **between check and
+dial** within a single request (and between requests until re-validation).
+**While that gap exists the transport must not be described as fully
+protected against rebinding.**
 
 **Decision (recorded for approval):**
 
-- **Baseline (S1/S2): connect-time destination classification (R5) on every
-  request, plus validation-time classification at config save.** The check
-  runs where the connection is about to be used, not only where it was
-  configured. Residual risk: TOCTOU between check and dial within a single
-  request — accepted and documented, because (a) the attacker must already
-  control DNS for a hostname *the user deliberately configured*, (b) the
-  desktop app is not a multi-tenant server, and (c) the destination still
-  requires the local privilege flag when private.
-- **Hardening option (S2 stretch / later): strict IP pinning.** A custom
-  transport dials the validated address for the connection's lifetime with
-  `Host` header and TLS SNI preserved, re-validating on reconnect. Deferred
-  from the baseline because it adds transport complexity that must not block
-  S1; it closes the TOCTOU window entirely when enabled.
-- **Not chosen:** always-on pinning in S1 (complexity/risk trade-off),
-  hostname denylists alone (defeated by non-canonical encodings — R5
-  normalizes instead), or disabling custom endpoints (violates D5).
+- **IP pinning is a prerequisite for enabling custom endpoints.** The
+  `openai-compat` kind is config-expressible but **disabled at
+  enable-time** until the pinning mechanism below ships. Built-in adapters
+  with fixed, host-validated hostnames ship first (S0-09 S2).
+- **Pinning requirements (all mandatory):**
+  1. **Resolve → validate → bind → dial:** resolve the hostname, classify
+     **every** address (R5, including non-canonical encodings), bind the
+     validated address set to *that connection's* transport (record family,
+     scope, and TTL), then dial the **pinned address**.
+  2. **TLS SNI carries the original hostname**; the **certificate is
+     verified against the original hostname** (SAN/CN) — never against the
+     pinned IP.
+  3. **Never disable TLS verification to implement pinning** —
+     `verify=False` does not exist in this design and must not be
+     introduced for pinning or any other reason.
+  4. **Re-validation:** on TTL expiry or reconnect, re-resolve →
+     re-validate → re-bind; any address failing classification fails
+     closed. Binding lifetime and re-resolution are per-connection
+     (aligns with R2 isolation).
+- **Not chosen:** always-on pinning deferred indefinitely (leaves the TOCTOU
+  open while custom endpoints are live), hostname denylists alone (defeated
+  by non-canonical encodings), disabling custom endpoints permanently
+  (violates D5), or trusting check-without-pin as "fully protected" (it is
+  not — see above).
 
 ## 4. Response and request hygiene
 
@@ -182,8 +203,9 @@ destinations.**
    asserts zero requests to the second origin).
 2. Imported config targets `169.254.169.254` or an intranet admin service →
    R5 blocks without local flag; R6 strips flags on import.
-3. DNS rebinding in the check/dial window → residual, documented; pinning
-   option closes it.
+3. DNS rebinding in the validation→connect→dial window (TOCTOU) →
+   **unresolved until pinning ships**; custom endpoints are gated off until
+   then (§3).
 4. Homograph host misleads the user → punycode normalization + visibility.
 5. Key in URL userinfo leaks via logged exception → R3 rejects userinfo.
 6. Connection A's header reaches B's origin → impossible by R2 structure.
@@ -212,14 +234,21 @@ dispatch errors (no silent recreate).
 **Integration:** stdlib loopback gateway denied without flag / works with
 it; hostile redirect server (authorization byte-compared, absent on hop 2);
 resolver monkeypatch (public name → `127.0.0.1`) blocked at R5 (rebinding
-simulation); oversized response aborts cleanly; concurrent burst of 16
-requests across 6 connections → observed in-flight ≤ global limit, all
-completed or `ConcurrencyBusyError`.
+simulation — baseline mitigation only; the validation-to-dial TOCTOU
+remains unresolved until pinning, §3); pinning suite (once shipped): dial
+pinned IP with `verify=True`, SNI = original hostname, certificate
+validated against the original hostname, TTL re-bind fails closed on a
+reclassified address, mutation removing hostname verification → fail;
+oversized response aborts cleanly; concurrent burst of 16 requests across
+6 connections → observed in-flight ≤ global limit, all completed or
+`ConcurrencyBusyError`.
 
 ## 9. Sprint placement
 
 URL validator, flag ladder, import stripping, destination policy, pool
 interfaces: **S1**. `SafeHTTPTransport` enforcement (R1/R2/R5, timeouts,
-size caps, client pool with §5 limits): **S2**. Strict IP pinning: **S2
-stretch / later hardening**. First-use acknowledgment + import interstitial
-UI: with provider settings UI (later phase); events exist from S1/S2.
+size caps, client pool with §5 limits): **S2**. **IP pinning (TLS-preserving,
+§3) — prerequisite for enabling `openai-compat` custom endpoints — lands in
+S2 before any custom-endpoint enablement** (not a stretch item). First-use
+acknowledgment + import interstitial UI: with provider settings UI (later
+phase); events exist from S1/S2.

@@ -28,20 +28,35 @@ class Capability(str, Enum):
     # adapter kinds, S0-01 §4)
 ```
 
-## 3. Evidence model
+## 3. Evidence model — persistent evidence vs transient suspect state
+
+Persistent evidence and the temporary suspect state are **separate
+structures with separate lifetimes** (review finding 6):
 
 ```python
-class CapabilityEvidence(BaseModel):
+class CapabilityEvidence(BaseModel):       # PERSISTENT — serialized
     capability: Capability
-    status: Literal["supported", "refuted"]
+    status: Literal["supported", "refuted"]  # refuted carries TTL + re-probe
     source: Literal["declared", "discovered", "observed"]
     at: datetime
+
+class SuspectState:                        # TRANSIENT — in-memory only
+    capability: Capability
+    since: datetime
+    hits: int
+    # session-scoped; NEVER written to config or state files;
+    # cleared by re-probe success or decay (§5)
 ```
+
+`CapabilityEvidence` is the only persisted form (declared/discovered inputs
+plus observed confirmations and TTL-bound refutations). `SuspectState` is a
+runtime marker produced by the first qualifying gate event (§5); it is
+discarded on process exit and never masquerades as evidence.
 
 **Effective set** for a model:
 
 ```
-effective = (declared ∪ discovered) − refuted
+effective = (declared ∪ discovered) − refuted − suspect
 ```
 
 | Source | Origin | Authority |
@@ -84,10 +99,12 @@ advances, nothing persisted) only when:
 4. Classification confidence is not `heuristic` (ambiguous bodies →
    `classification_ambiguous` event, no refutation).
 
-**Persistence:** first qualifying event ⇒ suspect only. A **second
-independent qualifying event** or a failed deliberate re-probe ⇒ `refuted`,
-persisted with **TTL (7 days proposed)** and automatic re-probe before
-long-term stickiness. Re-probe success or TTL expiry ⇒ restore.
+**Persistence:** first qualifying event ⇒ `SuspectState` (transient,
+in-memory, session-scoped — **not** `CapabilityEvidence`). A **second
+independent qualifying event** or a failed deliberate re-probe ⇒ `refuted`
+as **persistent evidence**, stored with **TTL (7 days proposed)** and
+automatic re-probe before long-term stickiness. Re-probe success or TTL
+expiry ⇒ restore (evidence updated; any suspect state cleared).
 
 **Only genuine unsupported-capability errors ever reach this gate.** Context
 overflow, content-filter refusals, auth, rate limits, server errors and

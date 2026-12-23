@@ -18,6 +18,19 @@ Repository facts marked **[FACT]**; proposals marked **[REC]**.
 targets, telemetry, selection state, UI — key off `id`. Renaming a display
 label does not touch `id`.
 
+**How immutability is guaranteed:**
+
+1. IDs are **generated write-once at connection creation** (never derived
+   from mutable fields) and never rewritten thereafter.
+2. Uniqueness is re-validated at **every config load** — duplicates are a
+   structural `ConfigError` (§4).
+3. No update or rename path may write `id`: any future settings API treats
+   the field as **read-only** (mutations address `label` and other fields
+   only).
+4. **Import preserves IDs as-is** and fails on collision with an existing,
+   different connection — imports never mint or reassign IDs.
+5. "Rename" therefore always means label-only; `id` is the permanent key.
+
 ## 2. Schema (specification — not implemented until S1)
 
 ```python
@@ -52,7 +65,8 @@ class ConnectionConfig(BaseModel):
     allow_private_network: bool = False  # privilege flag — stripped on import
     billing_consent: Literal["free_only", "allow_credits",
                              "allow_paid"] = "free_only"
-    cost_visibility: Literal["full", "none"] = "full"   # profile-derived
+    # cost_visibility is deliberately NOT a config field — it is
+    # provider-profile-derived (see the §2 note below)
     priority: int = 100               # lower = preferred (priority mode)
     enabled: bool = True
     models: list[ModelConfig]
@@ -78,6 +92,14 @@ inheriting the existing precedence: init kwargs > `PC_AGENT_*` env (nested
 `__`) > `config.json` > defaults **[FACT: framework already enforces this]**.
 No framework changes are required.
 
+**`cost_visibility` is provider-profile-derived [REC]** — absent from
+`ConnectionConfig` and not user-settable. Each adapter profile declares
+`full` or `none`: OpenAI/Groq/OpenRouter/Gemini declare `full` only where
+the provider actually returns per-response cost fields, otherwise `none`;
+the generic `openai-compat` profile defaults to **`none`** and is upgraded
+only if reliable cost reporting is established *and validated* for that
+endpoint. Free-only eligibility keys off this derived value (S0-04 §4).
+
 ## 3. Adapter registry
 
 ```python
@@ -96,8 +118,10 @@ class AdapterRegistry:
 
 ## 4. Validation — two stages, item-scoped
 
-1. **Structural** (pydantic strict): wrong types, duplicate `id`, malformed
-   slug, unknown enum values → `ConfigError` (whole load), consistent with
+1. **Structural** (pydantic strict): wrong types, duplicate `id`, **duplicate
+   `model_id` within a connection** (the same `model_id` on *different*
+   connections is legal — that is multi-account), malformed slug, unknown
+   enum values → `ConfigError` (whole load), consistent with
    today's `extra="forbid"` behavior **[FACT: `AppConfig.load()` raises on
    `ValidationError`]**.
 2. **Adapter resolution**: unknown `kind` → **quarantine**, not fatal:
@@ -118,6 +142,9 @@ deliberate local action (S0-05 §6).
 - Credential isolation: `base_url` and `credential_ref` are read from the
   same `ConnectionConfig` atomically — no code path can pair connection A's
   key with connection B's origin.
+- **Cost visibility:** the `openai-compat` profile defaults to
+  `cost_visibility = none`; it stays `none` unless reliable cost reporting
+  is established and validated for that endpoint (§2 note, S0-04 §4).
 - Imported configs listing custom endpoints trigger a hostname-visibility
   interstitial (S0-05 §7).
 
@@ -135,7 +162,6 @@ deliberate local action (S0-05 §6).
         "label": "Groq (personal)",
         "credential_ref": "cred_7f3a…",
         "billing_consent": "free_only",
-        "cost_visibility": "full",
         "priority": 10,
         "models": [
           {
@@ -160,6 +186,10 @@ Secrets never appear in this file — only opaque `credential_ref` values
 - Unknown kind → quarantined, event emitted, zero HTTP, other connections
   unaffected.
 - Duplicate/malformed `id` → `ConfigError`.
+- Duplicate `model_id` within one connection → `ConfigError`; the same
+  `model_id` on two connections → accepted (multi-account).
+- ID immutability: import colliding with an existing id → error; no update
+  path writes `id` (API contract test once the settings surface exists).
 - Two connections, same kind, distinct refs → independent credential
   resolution (assert per-connection binding).
 - `openai-compat` without `base_url` → validation error; http URL without

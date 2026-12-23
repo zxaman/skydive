@@ -70,6 +70,9 @@ supports user-supplied base URLs under the transport policy of
 quarantined item-scoped (fail closed for that connection; the application is
 not bricked). Future providers require no change to the selection/failover
 engine or to any "LLMManager" — registration plus a profile or adapter class.
+**Custom-endpoint gate:** the `openai-compat` kind is config-expressible but
+remains **disabled at enable-time until IP pinning ships**
+([S0-05 §3](../phase3/S0-05-safe-http-transport-security.md)).
 
 **D6 — Two selection modes.** (a) User-defined provider/model priority;
 (b) automatic selection by capability match, billing eligibility, health and
@@ -78,12 +81,20 @@ quarantine) before scoring.
 
 **D7 — Strict free-only default with no silent paid fallback.** Every
 connection carries `billing_consent: free_only | allow_credits | allow_paid`,
-default `free_only`. Pricing claims are fail-closed (unknown/stale = denied).
-Paid or credit-consuming candidates are excluded *before* scoring, and a
-pre-send egress assert is the last line of defense. Failover to a
-higher-consent candidate is an abort, never an automatic step-up. Preventive
-controls are strictly separated from detective (post-response) controls —
-see [S0-04](../phase3/S0-04-free-only-billing-threat-model.md).
+default `free_only`. `free_only` eligibility requires **reliable evidence
+that the selected request cannot incur a paid charge** — model pricing
+metadata alone is insufficient, and a user-attested cap is not independent
+verification. Pricing is fail-closed: unknown, stale, unverifiable or
+unreportable ⇒ denied (connection blocked). Paid or credit-consuming
+candidates are excluded *before* scoring, and a pre-send egress assert is
+the last line of defense. Failover to a higher-consent candidate is an
+abort, never an automatic step-up. An `outcome_unknown` result **halts the
+entire logical request** — no automatic same-provider retry and no
+automatic cross-provider failover
+([S0-03](../phase3/S0-03-selection-and-fallback.md),
+[S0-07](../phase3/S0-07-requestcheckpoint-boundary.md)). Preventive controls
+are strictly separated from detective (post-response) controls — see
+[S0-04](../phase3/S0-04-free-only-billing-threat-model.md).
 
 **D8 — Per-model capability detection.** Capability records are keyed by
 `(connection, model)` — never inherited from the provider kind. Effective set

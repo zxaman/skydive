@@ -47,11 +47,22 @@ Invariants:
 2. **Abort paths** (`PaidFeatureDisabledError`, `NoCandidateError`, budget
    exhausted) → nothing committed; attempt ledger returned with the error
    for diagnostics.
-3. **`outcome_unknown`:** timeouts are classified *before-send* vs
-   *after-send* (transport send phases). After-send →
-   `TimeoutError(outcome_unknown=True)`. For stateless chat the retry is
-   harmless (I1/I4 keep the transcript single-valued); the flag exists so
-   **Phase 4** can apply replay policy once tool execution has side effects.
+3. **`outcome_unknown` halts the entire logical request.** Timeouts are
+   classified *before-send* vs *after-send* (transport send phases);
+   anything whose non-delivery is not proven →
+   `TimeoutError(outcome_unknown=True)`. On that flag the engine **stops
+   the attempt chain: no automatic same-provider retry and no automatic
+   cross-provider failover** — switching providers re-sends the same
+   logical request and may cause duplicate billing (and duplicate
+   quota/token consumption). **Resume only when** (a) non-delivery is
+   proven (then it is no longer uncertain) or (b) a **verified provider
+   idempotency mechanism** makes replay safe. **Every permitted attempt
+   re-evaluates free-only billing eligibility** from scratch (S0-04).
+   Caller consent neither makes an uncertain retry safe nor silently
+   overrides `free_only` (§5); where idempotency is unavailable, the
+   duplicate-request and duplicate-billing risks are **disclosed**, not
+   assumed away. Phase 3 emits the flag and enforces the halt; replay
+   policy with action-side consequences remains Phase 4's (§6).
 4. **Context budget:** the rebuilt request is re-validated against each
    candidate's context window; overflow → `ContextTooLargeError` → advance.
    Compaction/truncation strategy is Phase 4 context management — Phase 3
@@ -76,17 +87,18 @@ Invariants:
   decision.
 - Usage/cost recorded per attempt (feeds S0-04 telemetry).
 
-## 5. Duplicate actions — the split
+## 5. Duplicate taxonomy — three distinct risks (review finding 4)
 
 | Risk | Phase | Mechanism |
 |---|---|---|
-| Same LLM turn committed twice | 3 | I1/I4 properties; commit only on validated finish |
-| Retry after `outcome_unknown` duplicates an *LLM call* | 3 | Safe for stateless chat; flag surfaced honestly |
-| Response lost after provider executed a tool-call turn; orchestrator re-sends → **second physical click** | **4/5/6** | Action ledger with action IDs + idempotency keys + verification-before-replay (Phase 6 confirms "did it already happen?") |
+| **Duplicate LLM request** — the same logical turn transmitted twice. I1/I4 keep the *transcript* single-valued, but tokens/quota are consumed twice | 3 | `outcome_unknown` **halts the entire logical request** (§3); resume only on proven non-delivery or verified idempotency; eligibility re-checked before every attempt |
+| **Duplicate billing** — a charge, credit or paid-quota consumption applied twice for one logical operation | 3 (prevent/detect) + 4 (reconcile) | Per-attempt free-only eligibility (S0-04); no automatic retry *or* cross-provider failover on uncertain outcomes; explicit disclosure when provider idempotency is unavailable; Phase 4 reconciliation |
+| **Duplicate physical desktop action** — e.g. orchestrator re-sends and a second click lands | **4/5/6** | Action ledger with action IDs + idempotency keys + verification-before-replay (Phase 6 confirms "did it already happen?") |
 
-Phase 3's obligation toward B: define and honor this contract, expose
-`outcome_unknown` truthfully, and never claim continuity guarantees it does
-not have.
+Phase 3's obligation toward B: define and honor this contract, emit
+`outcome_unknown`, **halt rather than retry**, disclose duplicate-request
+and billing risks where idempotency is unavailable, and never claim
+continuity guarantees it does not have.
 
 ## 6. Responsibility boundary table
 
@@ -94,7 +106,7 @@ not have.
 |---|---|---|---|---|
 | Provider attempt/failover continuity | **Owns** | consumes | — | — |
 | `RequestCheckpoint` + staging rules | **Owns** | consumes | — | — |
-| `outcome_unknown` emission | **Owns** | consumes (replay policy) | — | — |
+| `outcome_unknown` emission, request halt, per-attempt eligibility re-check | **Owns** | consumes (replay policy, billing reconciliation) | — | — |
 | Conversation/task state across turns | contract only | **Owns** | — | persists |
 | Tool registry & tool execution | — | **Owns** | executes | persists |
 | Duplicate physical action prevention | — | ledger design | verification | persists |

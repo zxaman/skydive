@@ -85,27 +85,40 @@ class CredentialStore(ABC):
 - Cross-machine restore necessarily requires key re-entry — documented
   behavior, not an error.
 
-## 7. Credential-unavailable state machine
+## 7. Credential resolution state machine — missing vs transient read failure
+
+A **missing credential** and a **temporary Credential Manager read failure**
+are distinct outcomes with distinct recovery (review finding 7):
 
 ```
-resolve(ref) ──found──────────────→ ready (key bound to transport)
-     │
-     ├─ missing ref / CredMan read failure
-     │     → CredentialMissingError (pre-flight, BEFORE any HTTP)
-     │     → connection.state = credential_missing
-     │     → excluded from selection candidates
-     │     → event provider_credential_missing(ref)   # ref only, no secret
-     │     → failover may advance to other accounts/connections
-     │
-     └─ HTTP 401/403 → AuthError
-           → circuit-break connection after N
-           → suggest rotation (§4)
-           → never auto-delete, never silent env-var fallback
+resolve(ref)
+  ├─ secret found ──────────────────────→ ready (key bound to transport)
+  │
+  ├─ ref genuinely absent (CredRead: not found)
+  │     → CredentialNotFoundError (pre-flight, BEFORE any HTTP)
+  │     → connection.state = credential_missing
+  │     → excluded from selection candidates
+  │     → event provider_credential_missing(ref)   # ref only, no secret
+  │     → re-entry required (user action); clears only on store()
+  │     → failover may advance to other accounts/connections
+  │
+  ├─ TRANSIENT read failure (locked profile, I/O error, store busy)
+  │     → CredentialReadError (pre-flight, BEFORE any HTTP)
+  │     → retry with backoff; temporary circuit — NOT marked missing
+  │     → NO re-entry prompt (nothing is missing)
+  │     → after N consecutive failures → credential_store_unavailable
+  │       (surfaced; still distinct from credential_missing)
+  │
+  └─ HTTP 401/403 → AuthError
+        → circuit-break connection after N
+        → suggest rotation (§4)
+        → never auto-delete, never silent env-var fallback
 ```
 
-- Pre-flight resolution means a missing key produces **zero network
+- Pre-flight resolution means either failure produces **zero network
   traffic**.
-- `credential_missing` clears only on explicit re-entry (`store()`).
+- `credential_missing` clears only on explicit re-entry (`store()`);
+  transient read failures clear on the next successful read.
 - Environment-variable keys are an explicit **development-only** escape
   hatch, consistent with the intentionally omitted dotenv source
   **[FACT: `settings.py` comments that dotenv/secrets sources are
@@ -131,8 +144,12 @@ resolve(ref) ──found──────────────→ ready (key
 
 - Rotation: ref unchanged; old value unreadable afterward; new value
   returned.
-- Missing ref → pre-flight `CredentialMissingError`, zero HTTP, connection
+- Missing ref → pre-flight `CredentialNotFoundError`, zero HTTP, connection
   excluded, event emitted, failover to second account succeeds.
+- Transient CredMan read failure (injected) → `CredentialReadError`, backoff
+  retry, **not** marked `credential_missing`, **no** re-entry prompt;
+  N consecutive failures → `credential_store_unavailable` (still distinct
+  from missing); success on a later retry restores `ready`.
 - Redaction canary (§5.4) across file + console + pytest capture.
 - Export payload scan: no secret material (structural assertion over
   generated export); import strips privilege flags; dangling refs →
@@ -146,6 +163,6 @@ resolve(ref) ──found──────────────→ ready (key
 ## 10. Sprint placement
 
 Threat model, ref scheme, export/redaction policy (this document, S0):
-**S0**. All three stores, redaction processor, error types, pre-flight
-check: **S1**. Rotation/orphan UX and export/import command: **S1 if
+**S0**. All three stores, redaction processor, error types (including the
+missing-vs-transient-read split of §7), pre-flight check: **S1**. Rotation/orphan UX and export/import command: **S1 if
 minimal, else later phase** (does not block adapters).

@@ -52,15 +52,18 @@ requires the same for:
 | Checkpoint I4 (single commit) | Commit on first chunk | Property test **fails** |
 | Redaction placement | Move redaction after `format_exc_info` | Canary test **fails** |
 | Refutation gate condition 3 | Allow refuting non-exercised capabilities | Gate-negative test **fails** |
+| `outcome_unknown` halt | Re-enable retry *or* cross-provider advance on uncertain outcomes | Uncertain-outcome suite (§4.5) **fails** |
 
 ## 4. Security test suites
 
 1. **Transport matrix (S0-05 §8):** URL validation, flag ladder, IP
    classification (incl. non-canonical encodings), redirect denial with
    zero second-origin calls, credential-isolation property (2 connections ×
-   100 requests), rebinding simulation via resolver monkeypatch, size cap,
-   pool bounds (lazy create ≤ cap, TTL eviction, busy-skip, shutdown
-   drain/idempotency, semaphore gating), privilege-flag stripping on import.
+   100 requests), rebinding simulation via resolver monkeypatch — baseline
+   mitigation only; the validation-to-dial TOCTOU remains **unresolved**
+   until pinning ships (S0-05 §3) — size cap, pool bounds (lazy create ≤
+   cap, TTL eviction, busy-skip, shutdown drain/idempotency, semaphore
+   gating), privilege-flag stripping on import.
 2. **Redaction canary (S0-06 §5):** plant `sk-canary-123` in config,
    transport and a forced exception → assert absent from log file, console,
    and pytest capture.
@@ -70,6 +73,24 @@ requires the same for:
 4. **Billing:** consent matrix (3 rungs × 4 tiers); zero-HTTP assertions
    for failed preventive gates; detective tripwire labeled as such in test
    names (never conflated with prevention).
+5. **Uncertain-outcome suite (review findings 1, 4, 8):**
+   - **`outcome_unknown` prevents both same-provider retry AND
+     cross-provider failover** — inject an after-send timeout; assert zero
+     subsequent dispatches to *any* candidate (same provider and other
+     providers), the logical request halted, and the attempt ledger records
+     the uncertain attempt; contrast case: proven non-delivery → retry
+     permitted with a fresh free-only eligibility check; mutation
+     re-enabling advance/retry-on-uncertain → test fails;
+   - free-quota exhaustion with potential paid-credit fallback → blocked or
+     advanced *within* free-only with **zero credit consumption**;
+   - caller-requested retry with stale/attestation-only pricing → still
+     blocked (consent never silently overrides `free_only`);
+   - ceiling qualification: positive spend ceiling → not eligible;
+     machine-verified zero-spend ceiling with pre-usage enforcement → may
+     qualify; user-attested cap alone → blocked;
+   - IP pinning without weakening TLS: dial pinned IP with `verify=True`,
+     SNI = original hostname, certificate validated against the original
+     hostname; mutation removing hostname verification → fail.
 
 ## 5. Acceptance criteria (Phase 3 = end of S5)
 
@@ -91,6 +112,9 @@ requires the same for:
 
 6. Under `free_only`, no test in the suite observes a paid/unknown/credit
    candidate dispatched (property + mutation evidence for P3/P4).
+   Additionally, under `outcome_unknown` **no dispatch occurs to any
+   provider** (same- or cross-provider) until non-delivery is proven or a
+   verified idempotency mechanism applies (S0-03/S0-07).
 7. Transport matrix green; redaction canary green; export safety green;
    credential-missing pre-flight produces zero HTTP.
 8. Pool invariants: active clients ≤ bound; in-flight ≤ global and

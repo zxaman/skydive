@@ -116,7 +116,8 @@ four-condition gate of [S0-02](S0-02-capability-registry.md) §5.
 | Billing | 402 / `insufficient_balance` | billing lane (S0-04 D2) | freeze under free_only | No |
 | Unexpected redirect | 3xx | `UnexpectedRedirectError` | non-retryable (S0-05 R1) | No |
 | Ambiguous 4xx | 400, no discriminating body | `InvalidRequestError` (heuristic) | **conservative default: non-refuting**; `classification_ambiguous` event | **No** |
-| Transport | connect/read/write/pool timeout, DNS, TLS | `TimeoutError`/`TransportError` | retry-same / discard staging + advance | No |
+| Transport — non-delivery **proven** (connect-phase failure or send-phase proof no bytes were delivered) | `TimeoutError(outcome_unknown=False)` | retry-same permitted; **free-only eligibility re-evaluated first** | No |
+| Transport — delivery **not proven** (after-send read/write/pool timeout, ambiguous send) | `TimeoutError(outcome_unknown=True)` | **HALT the entire logical request** — no same-provider retry, **no cross-provider failover**; resume only on proven non-delivery or verified provider idempotency (S0-07 §3) | No |
 
 **Conservative defaults:** ambiguous → not refuting; heuristic → not
 refuting; status-only 400 → not refuting; refutation scope = exercised

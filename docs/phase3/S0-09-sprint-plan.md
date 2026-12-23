@@ -10,10 +10,10 @@ this S0 set is explicitly approved.**
 |---|---|---|---|
 | **S0** | This documentation set + ADR-008 (`Proposed`) + review | — | Docs reviewed; **no code** |
 | **S1** | Config schema (`ProvidersConfig`, S0-01) · adapter registry + quarantine · error taxonomy (`providers/errors.py`) · credential stores + redaction processor + pre-flight (S0-06) · URL validator + flag ladder + import stripping (S0-05) · capability records + pre-flight filter interface (S0-02) · `RequestCheckpoint` types (S0-07) · status vocabulary (S0-04) | S0 approved | ruff · mypy native+win32 · compileall · focused + full pytest · Windows CredMan smoke |
-| **S2** | `SafeHTTPTransport` (R1/R2/R5, timeouts, size caps, **client pool with bounded lifecycle/concurrency**, S0-05 §5) · canonical types (S0-08) · `outcome_unknown` classification (S0-07) · OpenAI adapter profile + mock-transport harness · classifier skeleton | S1 | Gates + transport security unit matrix (S0-05 §8) |
+| **S2** | `SafeHTTPTransport` (R1/R2/R5, timeouts, size caps, **client pool with bounded lifecycle/concurrency**, S0-05 §5) · **IP pinning (TLS-preserving) — prerequisite for custom-endpoint enablement (S0-05 §3)** · canonical types (S0-08) · `outcome_unknown` classification (S0-07) · OpenAI adapter profile + mock-transport harness · classifier skeleton | S1 | Gates + transport security unit matrix (S0-05 §8) + pinning TLS assertions |
 | **S3** | Gemini native adapter · `list_models` discovery + cache (S0-02 §4) · capability index build | S2 | Gates + Gemini round-trip contract suite |
 | **S4** | Groq + OpenRouter profiles (OpenRouter fallback disabled, cost extraction) · selection modes + candidate pipeline (S0-03 §1–3) · quota header parsing (P6 inputs) | S2 (parallel with S3 after S2) | Gates + selection matrix tests |
-| **S5** | Failover engine (S0-03 §4) · `RequestCheckpoint` engine (staging/commit/discard, S0-07) · refutation machine (S0-02 §5) · preventive gates integration P1–P7 + egress assert + detective D1 (S0-04) · P5 attestation · circuits · TTL re-verification | S3 **and** S4 | Gates + mutation tests (P3/P4 independence, commit rules) + full failover matrix |
+| **S5** | Failover engine incl. **halt-on-`outcome_unknown`** (S0-03 §4) · `RequestCheckpoint` engine (staging/commit/discard, S0-07) · refutation machine (S0-02 §5) · preventive gates integration P1–P7 + egress assert + **request-level eligibility predicate** + detective D1 (S0-04) · P5 verified zero-spend ceiling · circuits · TTL re-verification | S3 **and** S4 | Gates + mutation tests (P3/P4 independence, commit rules, uncertain-outcome halt) + full failover matrix |
 
 Dependency graph:
 
@@ -75,7 +75,10 @@ hotkey/settings-persistence UI beyond provider configuration · changes to
    `idle_client_ttl_s=300`), concurrency (global 4 / per-connection 2),
    refutation TTL 7 days, pricing-claim TTL (proposed 24 h), backoff base
    0.5 s — all tunable, recorded for review.
-2. IP-pinning as S2-stretch hardening vs later (S0-05 §3 recommendation:
-   defer).
+2. IP-pinning timing — **decided**: prerequisite for enabling
+   `openai-compat` custom endpoints, scheduled in S2 before any enablement
+   (S0-05 §3). TLS requirements (SNI + certificate/hostname verification
+   against the original hostname; never `verify=False`) are part of that
+   scope.
 3. Export/import command and rotation UX in S1 vs later phase (S0-06 §10
    recommendation: minimal in S1).
