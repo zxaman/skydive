@@ -71,7 +71,9 @@ quarantined item-scoped (fail closed for that connection; the application is
 not bricked). Future providers require no change to the selection/failover
 engine or to any "LLMManager" — registration plus a profile or adapter class.
 **Custom-endpoint gate:** the `openai-compat` kind is config-expressible but
-remains **disabled at enable-time until IP pinning ships**
+remains **disabled until destination IP pinning is implemented and
+independently verified**, with TLS certificate verification against the
+original hostname and correct SNI preserved
 ([S0-05 §3](../phase3/S0-05-safe-http-transport-security.md)).
 
 **D6 — Two selection modes.** (a) User-defined provider/model priority;
@@ -82,12 +84,17 @@ quarantine) before scoring.
 **D7 — Strict free-only default with no silent paid fallback.** Every
 connection carries `billing_consent: free_only | allow_credits | allow_paid`,
 default `free_only`. `free_only` eligibility requires **reliable evidence
-that the selected request cannot incur a paid charge** — model pricing
-metadata alone is insufficient, and a user-attested cap is not independent
-verification. Pricing is fail-closed: unknown, stale, unverifiable or
-unreportable ⇒ denied (connection blocked). Paid or credit-consuming
-candidates are excluded *before* scoring, and a pre-send egress assert is
-the last line of defense. Failover to a higher-consent candidate is an
+that the selected request cannot incur a paid charge** — the same rule
+spelled out in [S0-04](../phase3/S0-04-free-only-billing-threat-model.md)
+§4: model pricing metadata alone is insufficient, and **user attestation
+alone never qualifies**. Pricing evidence is fail-closed — **unknown, stale
+or unverifiable always blocks**; **unreportable** model cost visibility does
+*not* automatically disqualify a connection **if a machine-verified,
+enforceable zero-spend ceiling** reliably proves the request cannot incur a
+paid charge. **Account-level billing uncertainty, paid-credit consumption
+risk and unenforceable limits (e.g. positive spend caps) always block.**
+Paid or credit-consuming candidates are excluded *before* scoring, and a
+pre-send egress assert is the last line of defense. Failover to a higher-consent candidate is an
 abort, never an automatic step-up. An `outcome_unknown` result **halts the
 entire logical request** — no automatic same-provider retry and no
 automatic cross-provider failover
@@ -98,10 +105,14 @@ are strictly separated from detective (post-response) controls — see
 
 **D8 — Per-model capability detection.** Capability records are keyed by
 `(connection, model)` — never inherited from the provider kind. Effective set
-= declared ∪ discovered − observed-refuted. Refutation requires four
-conditions (4xx status, allowlist evidence, capability actually exercised,
-double confirmation) and is TTL-bound with re-probe — see
-[S0-02](../phase3/S0-02-capability-registry.md).
+= **declared ∪ discovered − refuted − suspect**. The two exclusions have
+different lifetimes: **persistent `CapabilityEvidence`** (declared/discovered
+inputs plus observed confirmations and TTL-bound refutations) is serialized,
+while **temporary `SuspectState`** is session-scoped and in-memory only —
+never persisted — exactly as specified in
+[S0-02](../phase3/S0-02-capability-registry.md) §3/§5. Refutation requires
+four conditions (4xx status, allowlist evidence, capability actually
+exercised, double confirmation) and is TTL-bound with re-probe.
 
 **D9 — Local desktop perception and action systems stay separate.** Screen
 capture, microphone, mouse and keyboard remain future local components
@@ -132,9 +143,13 @@ prevention) belongs to Phases 4+ and is out of scope here.
 
 - Fail-closed pricing blocks new/unverified models until attested or
   discovered — deliberate friction.
-- Custom endpoints expand the transport attack surface; mitigated by
-  [S0-05](../phase3/S0-05-safe-http-transport-security.md) with residual
-  TOCTOU documented (optional IP pinning deferred as hardening).
+- Custom endpoints expand the transport attack surface; they remain
+  **disabled until destination IP pinning is implemented and independently
+  verified** — not optional, and never enable-before-verify — preserving
+  TLS certificate verification against the original hostname and correct
+  SNI ([S0-05](../phase3/S0-05-safe-http-transport-security.md) §3). The
+  validation-to-dial TOCTOU stays documented as unresolved until that
+  verification lands.
 - Hand-rolled wire code (no provider SDKs) means we own protocol drift;
   bounded by per-profile mock-transport contract suites
   ([S0-10](../phase3/S0-10-verification-strategy.md)).

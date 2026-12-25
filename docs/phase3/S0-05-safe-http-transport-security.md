@@ -52,6 +52,10 @@ metadata `169.254.169.254`), IPv6 ULA/`::1`, IPv4-mapped forms, `0.0.0.0`,
 multicast/reserved — **and non-canonical host encodings**
 (`2130706433`, `0x7f000001`, `0177.0.0.1` must be normalized before
 classification). Private/loopback refused unless `allow_private_network=True`.
+Resolution sets are evaluated **all-or-nothing**: if any returned address
+violates the policy, the **entire set is rejected for that attempt** —
+never filtered down to a passing subset (§3 pinning steps apply the same
+rule at bind and re-validation).
 R5 mitigates SSRF-class exposure but does **not** by itself eliminate DNS
 rebinding — see §3 (TOCTOU) and the pinning gate.
 
@@ -84,28 +88,198 @@ protected against rebinding.**
 
 - **IP pinning is a prerequisite for enabling custom endpoints.** The
   `openai-compat` kind is config-expressible but **disabled at
-  enable-time** until the pinning mechanism below ships. Built-in adapters
-  with fixed, host-validated hostnames ship first (S0-09 S2).
+  enable-time** until the pinning mechanism below ships **and is
+  independently verified** (the §3 "Not implemented / not verified" gate;
+  ADR-008 D5). Built-in adapters with fixed, host-validated hostnames
+  ship first (S0-09 S2).
 - **Pinning requirements (all mandatory):**
   1. **Resolve → validate → bind → dial:** resolve the hostname, classify
      **every** address (R5, including non-canonical encodings), bind the
      validated address set to *that connection's* transport (record family,
-     scope, and TTL), then dial the **pinned address**.
+     scope, and an absolute **binding deadline** set per the resolver
+     policy in "Pinning mechanism" below — the platform resolver supplies
+     no DNS TTL), then dial the **pinned address**.
   2. **TLS SNI carries the original hostname**; the **certificate is
      verified against the original hostname** (SAN/CN) — never against the
      pinned IP.
   3. **Never disable TLS verification to implement pinning** —
      `verify=False` does not exist in this design and must not be
      introduced for pinning or any other reason.
-  4. **Re-validation:** on TTL expiry or reconnect, re-resolve →
-     re-validate → re-bind; any address failing classification fails
-     closed. Binding lifetime and re-resolution are per-connection
-     (aligns with R2 isolation).
+  4. **Re-validation:** on binding-deadline expiry or reconnect, re-resolve →
+     re-validate → re-bind; **if any address in the new resolution fails
+     classification, the entire set is rejected and the connection fails
+     closed** (no dial, binding discarded). Binding lifetime and
+     re-resolution are per-connection (aligns with R2 isolation).
 - **Not chosen:** always-on pinning deferred indefinitely (leaves the TOCTOU
   open while custom endpoints are live), hostname denylists alone (defeated
   by non-canonical encodings), disabling custom endpoints permanently
   (violates D5), or trusting check-without-pin as "fully protected" (it is
   not — see above).
+
+### Pinning mechanism (implementation specification — [REC], not yet implemented)
+
+**Premise:** `trust_env=False` (next section) only suppresses environment
+proxy variables — it does **not** pin a destination IP. The default
+httpx/httpcore connect path performs its own DNS resolution inside the
+network backend's `connect_tcp`, so a hostname argument passed to the
+library can still be re-resolved at dial time. Pinning therefore requires
+a **custom transport / network-backend implementation** — not a
+configuration flag. **No such code exists in this repository yet; this
+section is specification only** (builds in S2, §9).
+
+**Required mechanism (all five steps, mandatory):**
+
+1. **Resolve and validate every destination address.** At connection
+   establishment, resolve the hostname once **via the resolver policy
+   below** and classify **every** returned address per R5 (including
+   non-canonical encodings). **All-or-nothing: if any returned address
+   violates the destination policy, reject the entire resolution set —
+   fail closed, no dial** (addresses are never filtered down to a passing
+   subset). Only a fully passing set is accepted; record its family,
+   scope and a **binding deadline** (platform `getaddrinfo()` exposes
+   **no** DNS TTLs — see resolver policy below). An empty set →
+   **fail closed, no dial.**
+2. **Bind the validated address set to that connection's pool entry.**
+   Binding is per-connection (R2 isolation); no other connection may dial
+   without running its own resolve → validate cycle.
+3. **Dial the pinned IP without a second uncontrolled DNS resolution.**
+   The socket connects to the **numeric pinned address** directly — no
+   DNS lookup occurs between validation and connect, closing the
+   validation-to-dial TOCTOU for that connection attempt.
+4. **Preserve the original HTTP authority and hostname for TLS.**
+   Protocol-specific authority preservation — the original authority is
+   **never** rewritten to the pinned IP, and its port representation is
+   preserved exactly:
+   - **HTTP/1.1:** the `Host` header carries the original authority —
+     the original hostname plus the port **exactly as originally
+     supplied**: if the original authority explicitly supplies a port,
+     that port is preserved verbatim (including an explicitly supplied
+     **default** port); if the original authority omits the port, that
+     omission is preserved (no port is introduced).
+   - **HTTP/2:** the `:authority` pseudo-header carries the same
+     original authority under the same port-representation rule (port
+     verbatim when explicitly supplied, omission preserved). HTTP/2 is
+     **not assumed**: no S0 document or transport profile
+     currently enables it; this rule applies **only if/when** a
+     transport profile explicitly enables HTTP/2 — until then,
+     HTTP/1.1 `Host` is the authority of record.
+   - **TLS:** SNI carries the original hostname, and the certificate is
+     verified against the original hostname (SAN/CN) with `verify=True` —
+     the **hostname only, never a port and never the pinned IP**.
+     `verify=False` remains forbidden (§2 R4).
+   The authority/hostname is used **only** at the request/TLS layers —
+   the socket itself connects to the numeric pinned IP using the
+   original effective destination port (step 3).
+5. **Re-resolve and revalidate on binding-deadline expiry and reconnect.**
+   When the binding deadline (resolver policy below) passes or a pooled
+   connection is re-established, re-run steps 1–3; **any address that now
+   fails classification rejects the whole new set** — fail closed,
+   binding discarded, no dial; the binding lifetime is per-connection.
+
+**Resolver and binding-lifetime policy:** `getaddrinfo()` (the platform
+resolver used by ordinary socket code) returns **no DNS TTL information**
+— this design does not imply otherwise. The binding deadline is set by
+exactly one of two documented sources:
+
+1. **TTL-aware resolver (preferred):** resolve via a DNS-protocol client
+   that follows the **complete DNS resolution chain** (CNAME chain plus
+   final A/AAAA records) and reads **each** applicable record TTL from
+   the DNS response. When the accepted resolution set contains records
+   with **different TTLs** — including a CNAME TTL shorter than the
+   final address records' TTLs — the binding deadline is the **earliest
+   applicable expiry across the complete chain** for every record in
+   the accepted set, subject to the configured hard cap: deadline =
+   `min(earliest applicable record/CNAME expiry, now + hard cap)`.
+   **No record may outlive its own TTL:** because the binding deadline
+   equals the earliest applicable expiry, the whole set expires
+   together — an expired record (or expired CNAME) can never remain
+   eligible for dialing merely because another record in the same set
+   has a longer TTL (any applicable expiry ends the entire binding →
+   re-resolve, §3 step 5). The exact numeric hard-cap value remains an
+   S2 implementation decision (as with `PINNED_BINDING_MAX_AGE` below).
+2. **Bounded re-resolution fallback (mandatory whenever individual DNS
+   TTLs cannot be obtained):** a documented **fixed maximum binding age**
+   constant (e.g. `PINNED_BINDING_MAX_AGE`, chosen at S2, conservative —
+   seconds-to-minutes, never infinite); binding deadline = `now + max
+   age`, regardless of any TTL. This provides a **bounded reuse period
+   only** — it does **not** verify, and must never be claimed to verify,
+   that each individual record is still within its (unknown) DNS TTL;
+   the fallback **cannot** assert individual record TTL expiry. After
+   the fallback deadline: re-resolve and revalidate (§3 step 5); an
+   expired fallback binding is **never** reused.
+
+In both cases the deadline is **absolute and enforced**: an expired
+binding **cannot be reused** — the pooled connection is torn down and must
+complete resolve → validate → bind again before any further dial; **no
+code path may dial on an expired binding**. In TTL-aware mode, **no
+individual record may be dialled after its own TTL (or CNAME) expiry** —
+under the earliest-expiry rule the whole set expires simultaneously, so a
+longer-TTL sibling can never keep an expired record eligible. In bounded
+fallback mode the same no-reuse rule is enforced against the fallback
+deadline, **without any claim of knowledge about individual (unknown)
+record TTLs**. Reconnect always re-resolves regardless of remaining
+age. Mutation extending a binding past its deadline → test fails (§8).
+
+**Feasible httpx/httpcore approach:** a custom `httpx.BaseTransport`
+(async equivalent where applicable) that wraps an `httpcore` pool whose
+**network backend / connect path is replaced**: the injected backend
+accepts the pre-resolved pinned IP (and optional local address) and
+performs the socket connect to that numeric address, while httpcore's TLS
+handshake keeps `server_hostname` = original hostname for SNI and
+certificate verification. **If the pinned httpcore version exposes no
+stable seam for injecting that backend at pool construction, a fully
+custom transport/network-backend implementation (own connect path) is
+required** — explicitly identified as the fallback. Either way this is a
+custom component to be built and reviewed in S2, not a library setting.
+
+**Not implemented / not verified:** this document does not claim the
+mechanism above is present, working, or verified. Implementation, its
+tests (§8) and independent verification are prerequisites for enabling
+`openai-compat` (D5 gate, ADR-008).
+
+### Environment proxies vs pinning (scoped policy, per review amendment)
+
+[FACT] `httpx` clients honor environment proxy variables (`HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY`) by default (`trust_env=True`). When such a
+proxy is active, the TCP peer is the **proxy**, not the configured
+destination — destination classification and IP pinning would then **not
+describe the actual connection**, and no destination-pinning protection can
+be claimed across an unverified proxy hop.
+
+**Selected policy (scoped — not a global transport default):**
+
+- **Custom endpoints requiring IP pinning (`openai-compat`):** the
+  connection's client is created with **`trust_env=False`** — environment
+  proxies are ignored and the client dials the **pinned address directly**,
+  so **no unverified proxy can bypass the destination-pinning guarantee**.
+  When a proxy variable is set, one `proxy_env_ignored` event is logged at
+  client creation. This flag is set **per connection on pinned/custom
+  endpoints only**.
+- **Standard provider connections (built-in kinds):** environment proxies
+  **remain honored** (`trust_env=True`, httpx default). Documented policy:
+  traffic to fixed, host-validated provider hostnames may traverse the
+  user's environment proxy; R5's local address classification still runs
+  (it classifies the resolved *destination*, not the proxy hop), but **IP
+  pinning and end-to-end destination guarantees are not in force through
+  the proxy** — and no such claim is made for standard connections
+  (pinning applies to custom endpoints; §3 above).
+- **Trusted-proxy mode: deferred, not implemented.** Letting a configured
+  proxy serve pinned connections would require destination validation and
+  pinning enforced *through* the proxy, which this design cannot verify.
+  Until a separate design is reviewed and approved, **no protection claims
+  are made for any proxied path**.
+
+**Residual risks / limitations:**
+
+1. Custom endpoints behind mandatory egress proxies lose direct
+   connectivity (`trust_env=False` cannot traverse the corporate proxy) —
+   escape hatch: run a **local gateway** as an explicitly approved local
+   endpoint (§6), not an environment proxy.
+2. Any future proxy support for custom endpoints requires the
+   trusted-proxy design above **plus independent review** before any
+   pinning claim.
+3. Corporate DNS manipulation and proxy infrastructure outside the user's
+   control remain outside this boundary for standard connections.
 
 ## 4. Response and request hygiene
 
@@ -215,6 +389,12 @@ destinations.**
    clients and concurrency; idle configs cost nothing.
 9. Hostile endpoint streams gigabytes → size cap (§4).
 10. Teardown with requests in flight → deterministic drain, never raises.
+11. Environment proxy (`HTTP_PROXY`/`HTTPS_PROXY`) reroutes the peer of a
+    pinned custom endpoint → impossible: pinned/custom clients use
+    `trust_env=False` and dial the pinned address directly (§3); mutation
+    flipping that client to `trust_env=True` → test fails. Standard
+    connections may traverse env proxies by documented policy (no pinning
+    claim there).
 
 ## 8. Test cases (spec)
 
@@ -230,25 +410,73 @@ idle evicted first), TTL eviction skips busy clients, shutdown idempotent
 and drains in-flight, global/per-connection semaphores gate and release
 fairly, checkout context-manager returns client on exception, post-shutdown
 dispatch errors (no silent recreate).
+- **proxy policy (scoped):** with `HTTP_PROXY`/`HTTPS_PROXY` set to a
+  recording local proxy, a pinned/custom-endpoint client (a) logs
+  `proxy_env_ignored`, (b) opens **zero** connections to the proxy and
+  dials the pinned address directly — no unverified proxy can bypass
+  pinning; a standard-provider client still honors env proxies (documented
+  policy, no pinning claim); mutation flipping the custom client to
+  `trust_env=True` → test fails.
+- **R7 hostname visibility:** import of a custom-endpoint config lists the
+  effective origin as `scheme://host:port` with the punycode-normalized
+  hostname **and the explicit port** (shown even when the scheme default
+  would omit it); `custom_endpoint_first_use(host)` is emitted **exactly
+  once** per custom connection on first dispatch (not re-emitted on later
+  dispatches); mutations — suppressing the event, dropping the port, or
+  displaying the raw Unicode hostname → test fails.
 
 **Integration:** stdlib loopback gateway denied without flag / works with
 it; hostile redirect server (authorization byte-compared, absent on hop 2);
 resolver monkeypatch (public name → `127.0.0.1`) blocked at R5 (rebinding
 simulation — baseline mitigation only; the validation-to-dial TOCTOU
-remains unresolved until pinning, §3); pinning suite (once shipped): dial
-pinned IP with `verify=True`, SNI = original hostname, certificate
-validated against the original hostname, TTL re-bind fails closed on a
-reclassified address, mutation removing hostname verification → fail;
-oversized response aborts cleanly; concurrent burst of 16 requests across
-6 connections → observed in-flight ≤ global limit, all completed or
+remains unresolved until pinning, §3); pinning suite (once shipped, per
+the §3 mechanism): the HTTP request uses the **original authority**
+(HTTP/1.1 `Host` — hostname + port exactly as originally supplied
+(explicit default port preserved, omission preserved) — or the
+`:authority` pseudo-header carrying the same original authority if a
+transport profile enables HTTP/2); TLS SNI and certificate validation
+use the original hostname only; the
+**underlying socket connects to the numeric pinned IP** (§3 step 3 — no
+second DNS resolution); destination proof is taken from the **client-side
+connected socket** — its `getpeername()` must equal the pinned IP
+(family + address) exactly. **Alternative
+server-side assertion:** the **accepted socket's `getsockname()`** (the
+server's *local* address — an accepted socket's `getpeername()` shows the
+**client's** address and is never used as destination proof) must equal
+the pinned IP, with the test topology documented (server bound to the
+pinned address, e.g. loopback with two addresses such as `127.0.0.1` and
+`127.0.0.2`, server bound to the pinned one). Either form reads the
+**wire address, not an argument**: a mutation where the dial path
+actually connects to address B while the pinned argument says A must
+fail both forms of the check. TLS assertions: SNI = original hostname,
+certificate chain validated against the original hostname, `verify=True`;
+authority assertion: the request's authority — HTTP/1.1 `Host`, or
+`:authority` when a transport profile enables HTTP/2 — equals the
+original authority **verbatim** (hostname + port exactly as originally
+supplied: explicit default port preserved, omission preserved) and
+**never** the pinned IP (mutations: rewriting the authority to the
+pinned IP → fail; explicitly supplied default port dropped → fail;
+explicitly supplied non-default port dropped or changed → fail; port
+introduced where the original authority omitted it → fail); mutations —
+(i) resolver returns a
+different address at dial time
+(second DNS lookup injected) → test fails, (ii) removal of hostname
+verification → test fails, (iii) binding-deadline expiry with a
+reclassified address → fail closed, and a mutation **extending a binding
+past its deadline** → test fails; **`trust_env=False` proxy tests (the
+proxy-policy unit bullet above) prove proxy bypass only — necessary but
+not sufficient, and never accepted as pinning evidence**; oversized
+response aborts cleanly; concurrent burst of 16 requests across 6
+connections → observed in-flight ≤ global limit, all completed or
 `ConcurrencyBusyError`.
 
 ## 9. Sprint placement
 
 URL validator, flag ladder, import stripping, destination policy, pool
 interfaces: **S1**. `SafeHTTPTransport` enforcement (R1/R2/R5, timeouts,
-size caps, client pool with §5 limits): **S2**. **IP pinning (TLS-preserving,
-§3) — prerequisite for enabling `openai-compat` custom endpoints — lands in
+size caps, client pool with §5 limits): **S2**. **IP pinning
+(TLS-preserving, custom network backend/transport per the §3 mechanism) —
+prerequisite for enabling `openai-compat` custom endpoints — lands in
 S2 before any custom-endpoint enablement** (not a stretch item). First-use
 acknowledgment + import interstitial UI: with provider settings UI (later
 phase); events exist from S1/S2.

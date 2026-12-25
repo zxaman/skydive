@@ -133,7 +133,7 @@ class AdapterRegistry:
 
 Privilege flags (`allow_insecure_http`, `allow_private_network`) are
 **stripped to `False` on any config import** — they can only be set by
-deliberate local action (S0-05 §6).
+deliberate local action (S0-05 §2 R6; §6).
 
 ## 5. Custom OpenAI-compatible endpoints
 
@@ -146,7 +146,7 @@ deliberate local action (S0-05 §6).
   `cost_visibility = none`; it stays `none` unless reliable cost reporting
   is established and validated for that endpoint (§2 note, S0-04 §4).
 - Imported configs listing custom endpoints trigger a hostname-visibility
-  interstitial (S0-05 §7).
+  interstitial (S0-05 §2 R7).
 
 ## 6. Example `config.json` fragment (illustrative)
 
