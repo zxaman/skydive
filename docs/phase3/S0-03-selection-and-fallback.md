@@ -10,6 +10,7 @@ saved connections
   → resolved (registry, S0-01 §4)        # quarantine removed
   → enabled                              # user toggle
   → billing-eligible (S0-04 hard gates)  # consent + fresh free claim
+  → freeze/marker-state clear (S0-04 §6/§8)  # no paid_detected freeze; no outstanding dispatch marker or restart quarantine
   → capability-satisfying (S0-02 §6)     # required ⊆ effective
   → scored / ordered                     # mode-specific (§2, §3)
   → failover attempts (§4)
@@ -17,9 +18,11 @@ saved connections
   → SafeHTTPTransport dispatch (S0-05)
 ```
 
-Hard gates run **before** scoring in both modes; the failover engine never
-sees a candidate that failed a gate (structural: you cannot fall back to
-what is not in the list).
+Hard gates run **before** scoring in both modes — including the S0-04 §6
+`paid_detected` freeze and the S0-04 §8 outstanding-marker /
+restart-quarantine exclusions — and the failover engine never sees a
+candidate that failed a gate (structural: you cannot fall back to what is
+not in the list).
 
 ## 2. Mode A — user-defined priority (default)
 
@@ -65,8 +68,17 @@ Per request, within `FailoverConfig` budgets (`max_attempts`,
 | `CredentialReadError` (transient store read failure) | backoff retry same connection; **not** marked missing | No |
 | `InvalidRequestError` / `ContextTooLargeError` | advance if window-dependent; else surface | No |
 | `PaidFeatureDisabledError` / `CreditSpendDisabledError` | **abort** — never advance to a higher-consent candidate | — |
+| `ContentFilterError` | **surface** — never advance, do not hammer (S0-08 §6) | No |
+| `ModelUnavailableError` | circuit-break connection/model; surface — **no ordinary failover** (S0-08 §6) | No |
+| `UnexpectedRedirectError` | **abort** — non-retryable (S0-05 R1, S0-08 §6) | No |
+| Billing `402` / `insufficient_balance` | **freeze** (`paid_detected`, S0-04 D2) — no advance under `free_only` | No |
 | `NoCandidateError` | abort with explicit "no eligible candidate" | — |
 | Budget exhausted / all candidates failed | abort with attempt ledger attached | — |
+
+Any error class not listed in this table follows the **Failover
+permitted?** column of [S0-08](S0-08-api-normalization.md) §6, which is
+authoritative — an unlisted class **never** receives ordinary failover by
+default.
 
 **Abort / halt vs advance invariant [REC]:** consent-related failures are
 *aborts*; uncertain outcomes are *halts* (both non-advance categories);
@@ -99,8 +111,13 @@ failover engine must honor:
   **no automatic same-provider retry and no automatic cross-provider
   failover**: switching providers re-sends the same logical request and may
   cause duplicate billing (S0-07 §3 is the single source of truth). Resume
-  only when non-delivery is proven or a verified provider idempotency
-  mechanism makes replay safe; **free-only eligibility is re-evaluated
+  only per S0-07 §3 — proven non-delivery (a new dispatch then subject to
+  the applicable safety and eligibility checks) or the four-gated recovery
+  procedure of S0-04 §8 clearing rule (b) explicitly authorizing
+  continuation; verified provider idempotency never bypasses an
+  outstanding dispatch marker, and a completed outcome never authorizes
+  re-execution of the same logical request; **free-only eligibility is
+  re-evaluated
   before every permitted attempt**; caller consent never silently overrides
   `free_only`. Duplicate *physical actions* remain Phase 4's problem
   (S0-07 §5).
@@ -125,7 +142,10 @@ failover engine must honor:
 - Priority ordering deterministic across 100 runs; auto mode stable given
   fixed health/latency inputs.
 - Failover matrix: one fixture per taxonomy row → assert action
-  (retry/advance/circuit/abort) and refutation flag.
+  (retry/advance/circuit/abort) and refutation flag; **mutation routing
+  any no-failover class (`ContentFilterError`, `ModelUnavailableError`,
+  `UnexpectedRedirectError`, billing `402`) to ordinary advance →
+  matrix fails.**
 - Context integrity: hash(committed) identical across all attempts; N
   injected failures → exactly 1 committed message.
 - Mutation: remove consent filter → failover-to-paid test fails; remove

@@ -54,9 +54,18 @@ Invariants:
    the attempt chain: no automatic same-provider retry and no automatic
    cross-provider failover** — switching providers re-sends the same
    logical request and may cause duplicate billing (and duplicate
-   quota/token consumption). **Resume only when** (a) non-delivery is
-   proven (then it is no longer uncertain) or (b) a **verified provider
-   idempotency mechanism** makes replay safe. **Every permitted attempt
+   quota/token consumption). **Resume only when** (a) non-delivery is proven (then it is no longer
+   uncertain) — a new dispatch may then proceed subject to the
+   applicable safety and eligibility checks — or (b) the documented
+   recovery procedure of S0-04 §8 clearing rule (b) applies with all
+   four gates satisfied and explicitly authorizes the continuation. A
+   **verified provider idempotency mechanism** makes replay technically
+   safe at the request level but does not clear an outstanding dispatch
+   marker and does not authorize dispatch to a connection that the
+   marker blocks (S0-04 §8 defines no idempotency bypass mechanism); a
+   completed outcome confirmed by provider-side evidence resolves the
+   uncertainty and never authorizes executing the same logical request
+   again. **Every permitted attempt
    re-evaluates free-only billing eligibility** from scratch (S0-04).
    Caller consent neither makes an uncertain retry safe nor silently
    overrides `free_only` (§5); where idempotency is unavailable, the
@@ -68,7 +77,12 @@ Invariants:
    Compaction/truncation strategy is Phase 4 context management — Phase 3
    never silently truncates.
 5. **Persistence:** checkpoint lifetime is the request chain (in-memory).
-   Surviving process restarts is Phase 9 (`storage/`).
+   Surviving process restarts is Phase 9 (`storage/`). The checkpoint and
+   attempt ledger provide **no crash recovery**: restart safety comes
+   solely from the complete durable billing-safety state of S0-04 §8 —
+   dispatch markers, outcome receipts and freeze records — minimal
+   billing-safety state, not checkpoint content; the Phase 9 boundary for
+   checkpoint content is unchanged.
 
 ## 4. Partial streaming behavior
 
@@ -91,7 +105,7 @@ Invariants:
 
 | Risk | Phase | Mechanism |
 |---|---|---|
-| **Duplicate LLM request** — the same logical turn transmitted twice. I1/I4 keep the *transcript* single-valued, but tokens/quota are consumed twice | 3 | `outcome_unknown` **halts the entire logical request** (§3); resume only on proven non-delivery or verified idempotency; eligibility re-checked before every attempt |
+| **Duplicate LLM request** — the same logical turn transmitted twice. I1/I4 keep the *transcript* single-valued, but tokens/quota are consumed twice | 3 | `outcome_unknown` **halts the entire logical request** (§3); resume only on proven non-delivery or the four-gated recovery procedure of S0-04 §8 clearing rule (b) explicitly authorizing continuation; verified idempotency never bypasses an outstanding dispatch marker; eligibility re-checked before every attempt |
 | **Duplicate billing** — a charge, credit or paid-quota consumption applied twice for one logical operation | 3 (prevent/detect) + 4 (reconcile) | Per-attempt free-only eligibility (S0-04); no automatic retry *or* cross-provider failover on uncertain outcomes; explicit disclosure when provider idempotency is unavailable; Phase 4 reconciliation |
 | **Duplicate physical desktop action** — e.g. orchestrator re-sends and a second click lands | **4/5/6** | Action ledger with action IDs + idempotency keys + verification-before-replay (Phase 6 confirms "did it already happen?") |
 
@@ -114,6 +128,11 @@ continuity guarantees it does not have.
 | Crash resume / task history | — | — | — | **Owns** |
 | Screen/mic/mouse/keyboard perception & action | — | — | **Owns** (local only) | — |
 | Free-only/capability hard gates | **Owns** | — | — | — |
+
+**Retry boundary:** Mid-stream regeneration follows §4. Retryable API
+error handling follows [S0-08](S0-08-api-normalization.md) §6. Neither
+mechanism authorizes retry, replay, or failover of a halted request
+whose outcome is `outcome_unknown`; such requests resume only under §3.
 
 ## 7. Test cases (spec)
 
