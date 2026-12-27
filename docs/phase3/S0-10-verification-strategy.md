@@ -57,7 +57,8 @@ requires the same for:
 ## 4. Security test suites
 
 1. **Transport matrix (S0-05 §8):** URL validation, flag ladder, IP
-   classification (incl. non-canonical encodings), redirect denial with
+   classification (incl. non-canonical encodings; cloud metadata destinations
+   always denied under both flag settings, S0-05 R5), redirect denial with
    zero second-origin calls, credential-isolation property (2 connections ×
    100 requests), rebinding simulation via resolver monkeypatch — baseline
    mitigation only; the validation-to-dial TOCTOU remains **unresolved**
@@ -218,6 +219,12 @@ requires the same for:
      entire set is rejected; **zero socket connections and zero HTTP
      requests**; mutation filtering out the private address and
      continuing with the public address → test fails;
+   - **cloud metadata resolution (S0-05 R5):** the resolver returns a listed
+     metadata address (IPv4, embedded IPv6 form, or `fd00:ec2::254`) with
+     **`allow_private_network=True`** → the entire resolution set is rejected;
+     a listed metadata hostname is refused **before any resolver call**; zero
+     socket connections and zero HTTP requests; mutation removing the metadata
+     check → test fails;
    - **empty resolution set:** the resolver returns **zero addresses** →
      fail closed: binding discarded, error surfaced, **zero socket
      connections and zero HTTP requests**; mutation accepting an empty

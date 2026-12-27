@@ -32,6 +32,8 @@ from pydantic_settings import (
 )
 
 from pc_agent.errors import ConfigError
+from pc_agent.providers.config import ProvidersConfig
+from pc_agent.providers.registry import validate_providers
 
 logger = structlog.get_logger(__name__)
 
@@ -138,6 +140,9 @@ class AppConfig(BaseSettings):
     app_name: str = "PC Agent"
     environment: Environment = "development"
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    # Phase 3 (S0-01 §2): additive section — absent means empty provider set,
+    # so Phase 1/2 configuration files keep loading unchanged.
+    providers: ProvidersConfig = Field(default_factory=ProvidersConfig)
 
     # Path consulted by the custom JSON source during instantiation. Set only
     # inside load(); single-threaded at startup by design.
@@ -174,11 +179,15 @@ class AppConfig(BaseSettings):
         previous = cls._active_file_path
         cls._active_file_path = target
         try:
-            return cls()
+            config = cls()
         except ValidationError as exc:
             raise ConfigError(f"invalid configuration: {_format_validation_errors(exc)}") from exc
         finally:
             cls._active_file_path = previous
+        # S0-01 §4 adapter resolution: known-kind rule violations raise
+        # ConfigError (whole load); unknown kinds are quarantined and logged.
+        validate_providers(config.providers.items)
+        return config
 
     def save(self, path: Path | None = None) -> Path:
         """Persist the configuration atomically (temp file + rename).
