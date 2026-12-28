@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pc_agent.providers.config import ConnectionConfig
 from pc_agent.providers.errors import DestinationPolicyError, UrlValidationError
-from pc_agent.redaction import REDACTED
+from pc_agent.redaction import REDACTED, SECRET_QUERY_KEYS
 
 __all__ = [
     "DEFAULT_PORTS",
@@ -40,12 +40,14 @@ DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
 
 #: Query parameters whose values are secret-shaped and redacted in all
 #: logs/displays (S0-05 R3).
-SECRET_QUERY_KEYS: frozenset[str] = frozenset({"key", "token", "api_key"})
+# Shared with free-text redaction; see pc_agent.redaction.SECRET_QUERY_KEYS.
 
 _UINT32_RE = re.compile(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)\Z")
 _DOTTED_RE = re.compile(r"[^.]+(?:\.[^.]+){3}\Z")
 #: Characters that never belong in a host; rejected before any parsing.
 _FORBIDDEN_HOST_CHARS = re.compile(r"[\s\x00-\x1f\x7f/\\@?#\[\]%<>\"']")
+#: One LDH DNS label: letters, digits and interior hyphens, 1-63 characters.
+_LDH_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 #: A final DNS label that is all digits or 0x-hex: an IPv4 shorthand, never a TLD.
 _NUMERIC_LAST_LABEL_RE = re.compile(r"(?:[0-9]+|0[xX][0-9a-fA-F]*)\Z")
 
@@ -121,9 +123,14 @@ def canonicalize_host(host: str) -> str:
             "ambiguous numeric IPv4 host form is not accepted; use dotted-quad notation"
         )
     try:
-        return candidate.encode("idna").decode("ascii")
+        encoded = candidate.encode("idna").decode("ascii")
     except (UnicodeError, UnicodeDecodeError) as exc:
         raise UrlValidationError("cannot normalize host") from exc
+    if len(encoded) > 253 or not all(_LDH_LABEL_RE.fullmatch(lbl) for lbl in encoded.split(".")):
+        # The IDNA codec does not enforce LDH labels; a leading or trailing
+        # hyphen, underscore or empty label is never a valid hostname.
+        raise UrlValidationError("malformed host: invalid DNS label")
+    return encoded
 
 
 def _is_always_denied_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

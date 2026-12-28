@@ -20,6 +20,22 @@ from pc_agent.providers.urls import (
     validate_url,
 )
 
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests never touch the network: any real DNS lookup or socket
+    connection fails the test. Resolution is exercised only via injected
+    fakes (the S2 pinning seam)."""
+    import socket
+
+    def _forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("unit test attempted real network access")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _forbid)
+    monkeypatch.setattr(socket.socket, "connect", _forbid)
+    monkeypatch.setattr(socket.socket, "connect_ex", _forbid)
+
+
 # --- R3: scheme, userinfo, punycode, port, query -----------------------------
 
 
@@ -900,3 +916,157 @@ def test_metadata_errors_never_expose_secret(url: str, flags: dict[str, bool]) -
     with pytest.raises(UrlValidationError) as info:
         validate_url(url, **flags)
     assert CANARY not in str(info.value)
+
+
+# --- S1 review: mixed / empty / encoded DNS results, zone ids, redaction ------
+
+
+def test_mixed_public_and_metadata_resolution_refuses_whole_set() -> None:
+    with pytest.raises(DestinationPolicyError):
+        check_destination_policy(["93.184.216.34", "169.254.169.254"], allow_private_network=True)
+
+
+def test_ipv4_mapped_metadata_address_refused() -> None:
+    with pytest.raises(DestinationPolicyError):
+        check_destination_policy(["::ffff:169.254.169.254"], allow_private_network=True)
+
+
+def test_ipv6_metadata_address_with_zone_id_refused() -> None:
+    with pytest.raises(DestinationPolicyError):
+        check_destination_policy(["fd00:ec2::254%eth0"], allow_private_network=True)
+
+
+def test_empty_dns_result_fails_closed() -> None:
+    with pytest.raises(DestinationPolicyError):
+        check_destination_policy([], allow_private_network=False)
+
+
+def test_unparseable_resolved_address_refused() -> None:
+    with pytest.raises(DestinationPolicyError):
+        check_destination_policy(["not-an-ip"], allow_private_network=False)
+
+
+def test_mixed_public_and_private_refused_without_flag() -> None:
+    with pytest.raises(DestinationPolicyError):
+        check_destination_policy(["93.184.216.34", "10.0.0.5"], allow_private_network=False)
+
+
+@pytest.mark.parametrize(
+    "numeric",
+    ["2852039166", "0xa9fea9fe", "0251.0376.0251.0376"],
+)
+def test_numeric_forms_of_metadata_canonicalize_and_are_refused(numeric: str) -> None:
+    host = canonicalize_host(numeric)
+    assert host == "169.254.169.254"
+    with pytest.raises(DestinationPolicyError):
+        resolve_destination(
+            host,
+            allow_private_network=True,
+            resolver=lambda _h, _p: pytest.fail("resolver must not be called for metadata"),
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["METADATA.GOOGLE.INTERNAL", "metadata.google.internal.", "Metadata.Goog."],
+)
+def test_metadata_hostnames_refused_case_insensitively_and_with_trailing_dot(name: str) -> None:
+    with pytest.raises(DestinationPolicyError):
+        resolve_destination(
+            canonicalize_host(name),
+            allow_private_network=False,
+            resolver=lambda _h, _p: pytest.fail("resolver must not be called for metadata"),
+        )
+
+
+def test_bare_metadata_hostname_is_not_denied_by_policy() -> None:
+    """User decision (metadata policy): bare 'metadata' is not denied."""
+    assert canonicalize_host("metadata") == "metadata"
+
+
+def test_userinfo_never_survives_into_redacted_url() -> None:
+    with pytest.raises(UrlValidationError):
+        validate_url("https://user:hunter2@example.com/")
+
+
+# --- S1 independent review: malformed hostnames, IDN, ports, pinning contract -
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["-a.com", "a-.com", "a_b.com", "a..b", "a." + "b" * 64 + ".com", "x" * 250 + ".com"],
+)
+def test_malformed_dns_labels_rejected(host: str) -> None:
+    with pytest.raises(UrlValidationError):
+        canonicalize_host(host)
+
+
+def test_valid_ldh_hostname_and_punycode_still_accepted() -> None:
+    assert canonicalize_host("api-1.example.com") == "api-1.example.com"
+    assert canonicalize_host("münchen.de") == "xn--mnchen-3ya.de"
+
+
+def test_fullwidth_homograph_of_metadata_hostname_is_denied() -> None:
+    host = canonicalize_host("\uff4d\uff45\uff54\uff41\uff44\uff41\uff54\uff41.goog")
+    assert host == "metadata.goog"
+    with pytest.raises(DestinationPolicyError):
+        resolve_destination(
+            host,
+            allow_private_network=True,
+            resolver=lambda _h, _p: pytest.fail("resolver must not be called"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("url", "origin"),
+    [
+        ("https://example.com:8443/v1", "https://example.com:8443"),
+        ("https://example.com:443/v1", "https://example.com:443"),
+        ("HTTPS://Example.COM/v1", "https://example.com:443"),
+    ],
+)
+def test_explicit_ports_are_preserved_and_scheme_host_normalized(url: str, origin: str) -> None:
+    assert validate_url(url).origin == origin
+
+
+def test_ipv6_zone_identifier_in_url_is_rejected() -> None:
+    with pytest.raises(UrlValidationError):
+        validate_url("https://[fe80::1%25eth0]/")
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://[::1/", "https://[::1]x/", "https://[::1]]/"],
+)
+def test_malformed_bracketed_ipv6_rejected_without_echo(url: str) -> None:
+    with pytest.raises(UrlValidationError) as info:
+        validate_url(url)
+    assert "::1" not in str(info.value)
+
+
+def test_resolution_returns_the_full_validated_set_for_pinning() -> None:
+    """Contract for S2 pinning: the caller receives every address that passed
+    policy, so it can pin to that set. S1 does not pin; no transport exists."""
+    addresses = resolve_destination(
+        "api.example.com",
+        allow_private_network=False,
+        resolver=lambda _h, _p: [
+            (2, 1, 6, "", ("93.184.216.34", 0)),
+            (10, 1, 6, "", ("2606:2800:220:1::1", 0, 0, 0)),
+        ],
+    )
+    assert addresses == ["93.184.216.34", "2606:2800:220:1::1"]
+
+
+def test_dns_rebinding_mix_is_refused_as_a_whole() -> None:
+    """A set that mixes a public address with a private one is refused entirely,
+    never filtered down to the public subset."""
+    with pytest.raises(DestinationPolicyError):
+        resolve_destination(
+            "api.example.com",
+            allow_private_network=False,
+            resolver=lambda _h, _p: [
+                (2, 1, 6, "", ("93.184.216.34", 0)),
+                (2, 1, 6, "", ("127.0.0.1", 0)),
+            ],
+        )

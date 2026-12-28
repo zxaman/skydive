@@ -30,10 +30,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from pc_agent.errors import ConfigError
-from pc_agent.providers.config import ProvidersConfig
+from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
 from pc_agent.providers.registry import (
     AdapterRegistry,
     ConnectionResolution,
+    resolved_connections,
     validate_providers,
 )
 from pc_agent.providers.urls import custom_endpoint_origins, strip_privilege_flags_all
@@ -56,6 +57,11 @@ class ProvidersImport:
 
     custom_origins: tuple[str, ...]
     """Effective ``scheme://host:port`` of custom endpoints, for the interstitial."""
+
+    @property
+    def resolved_connections(self) -> tuple[ConnectionConfig, ...]:
+        """Connections eligible for binding or selection (quarantine excluded)."""
+        return resolved_connections(self.resolutions)
 
 
 def _format_validation(exc: ValidationError) -> str:

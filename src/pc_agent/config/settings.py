@@ -19,11 +19,12 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import structlog
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -32,8 +33,12 @@ from pydantic_settings import (
 )
 
 from pc_agent.errors import ConfigError
-from pc_agent.providers.config import ProvidersConfig
-from pc_agent.providers.registry import validate_providers
+from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
+from pc_agent.providers.registry import (
+    ConnectionResolution,
+    resolved_connections,
+    validate_providers,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -148,6 +153,14 @@ class AppConfig(BaseSettings):
     # inside load(); single-threaded at startup by design.
     _active_file_path: ClassVar[Path | None] = None
 
+    # S0-01 §4 resolution state, retained so S2 selection and status consume the
+    # same outcome as load-time validation. ``None`` = not yet validated.
+    _provider_resolutions: tuple[ConnectionResolution, ...] | None = PrivateAttr(default=None)
+    # Snapshot of ``providers.items`` the resolutions were computed from. The
+    # items list is mutable, so a cached resolution is reused only while the
+    # current configuration still matches it; otherwise it is recomputed.
+    _resolution_snapshot: tuple[dict[str, Any], ...] | None = PrivateAttr(default=None)
+
     model_config = SettingsConfigDict(
         env_prefix=CONFIG_ENV_PREFIX,
         env_nested_delimiter="__",
@@ -186,8 +199,39 @@ class AppConfig(BaseSettings):
             cls._active_file_path = previous
         # S0-01 §4 adapter resolution: known-kind rule violations raise
         # ConfigError (whole load); unknown kinds are quarantined and logged.
-        validate_providers(config.providers.items)
+        config._store_resolutions(validate_providers(config.providers.items))
         return config
+
+    def _current_snapshot(self) -> tuple[dict[str, Any], ...]:
+        return tuple(item.model_dump(mode="json") for item in self.providers.items)
+
+    def _store_resolutions(self, resolutions: Sequence[ConnectionResolution]) -> None:
+        self._provider_resolutions = tuple(resolutions)
+        self._resolution_snapshot = self._current_snapshot()
+
+    @property
+    def provider_resolutions(self) -> tuple[ConnectionResolution, ...]:
+        """Adapter-resolution outcome for every configured connection.
+
+        Validated lazily when the instance was not produced by :meth:`load`, so
+        an unvalidated configuration can never expose providers as usable.
+        Known-kind violations raise ``ConfigError`` here as well.
+        """
+        cached = self._provider_resolutions
+        if cached is None or self._resolution_snapshot != self._current_snapshot():
+            resolutions = tuple(validate_providers(self.providers.items))
+            self._store_resolutions(resolutions)
+            return resolutions
+        return cached
+
+    @property
+    def resolved_providers(self) -> tuple[ConnectionConfig, ...]:
+        """The S2 integration contract: connections eligible for binding and
+        selection. Quarantined connections (unknown kind or capability) are
+        excluded. Consumers must use this, not ``providers.items``, which keeps
+        quarantined entries so saving the file does not drop them.
+        """
+        return resolved_connections(self.provider_resolutions)
 
     def save(self, path: Path | None = None) -> Path:
         """Persist the configuration atomically (temp file + rename).

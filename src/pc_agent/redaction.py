@@ -28,7 +28,13 @@ import traceback
 from collections.abc import MutableMapping
 from typing import Any
 
-__all__ = ["REDACTED", "SECRET_KEY_RE", "redaction_processor", "sanitize_text"]
+__all__ = [
+    "REDACTED",
+    "SECRET_KEY_RE",
+    "SECRET_QUERY_KEYS",
+    "redaction_processor",
+    "sanitize_text",
+]
 
 #: Replacement token used everywhere (S0-06 §5.1).
 REDACTED = "***REDACTED***"
@@ -42,13 +48,53 @@ _SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Provider API keys (OpenAI/Groq/OpenRouter/Gemini style).
     re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{8,}"),
-    # Authorization header material.
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]+"),
-    # name=value / name: value pairs with a secret-ish name.
+    # Authorization header material: the credential after the scheme word.
+    re.compile(r"(?i)\b(?:bearer|basic|digest|token)\s+[A-Za-z0-9._~+/=\-]+"),
+    # name=value / name: value pairs with a secret-ish name, including quoted
+    # names and values as they appear in dict reprs and JSON bodies
+    # ({'api_key': 'x'}, {"password": "x"}) and compound names (SECRET_KEY=x,
+    # access_token=x). ``token(?!s)`` keeps usage counters such as max_tokens or
+    # input_tokens visible for billing diagnostics.
     re.compile(
-        r"(?i)\b(api[_-]?key|apikey|token|password|secret|authorization)"
-        r"\b\s*[=:]\s*[^\s;,&\"']+"
+        r"(?i)([\"']?)(?:[A-Za-z0-9]+[_-])*"
+        r"(?:api[_-]?key|apikey|token(?!s)|password|passwd|secret|authorization|credential)"
+        r"(?:[_-]key)?(?![A-Za-z0-9])\1\s*[=:]\s*"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s;,&\"'}\]]+)"
     ),
+)
+
+#: Secret-shaped query parameter names (lowercase). S0-05 R3 specifies
+#: ``key``, ``token`` and ``api_key``; the remaining names are the S1 review
+#: expansion (access/refresh/id tokens, client secrets, passwords, and
+#: authorization-related parameters). This set is the single source for both
+#: structured URL redaction (``providers.urls.redact_query``) and free-text
+#: redaction below, so the two paths cannot drift apart.
+SECRET_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "key",
+        "token",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "client_secret",
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+        "auth",
+    }
+)
+
+#: Secret-shaped query parameters in free text, e.g. a URL embedded in an
+#: exception message. Applied separately so the parameter name is kept.
+_QUERY_SECRET_RE: re.Pattern[str] = re.compile(
+    r"(?i)((?<=[?&])(?:"
+    + "|".join(re.escape(k) for k in sorted(SECRET_QUERY_KEYS, key=len, reverse=True))
+    + r")=)[^&\s#\"'<>]+"
 )
 
 
@@ -56,13 +102,19 @@ def sanitize_text(value: str) -> str:
     """Scrub secret-shaped substrings from *value* (never raises)."""
     for pattern in _SECRET_VALUE_PATTERNS:
         value = pattern.sub(REDACTED, value)
-    return value
+    return _QUERY_SECRET_RE.sub(lambda m: m.group(1) + REDACTED, value)
 
 
 def _scrub(value: Any) -> Any:
-    """Recursively scrub strings inside dicts/lists/tuples."""
+    """Recursively scrub strings inside dicts/lists/tuples.
+
+    Exception objects are rendered to sanitized text, never passed through:
+    their ``str()`` may carry a secret and a downstream renderer would print it.
+    """
     if isinstance(value, str):
         return sanitize_text(value)
+    if isinstance(value, BaseException):
+        return sanitize_text(f"{type(value).__name__}: {value}")
     if isinstance(value, dict):
         return {
             key: (REDACTED if isinstance(key, str) and SECRET_KEY_RE.search(key) else _scrub(item))

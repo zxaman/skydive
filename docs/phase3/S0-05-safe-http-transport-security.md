@@ -33,7 +33,13 @@ impossible by construction.
 **reject userinfo** (`user:pass@host` — credentials-in-URL leak via logs);
 normalize host to punycode/IDN-ASCII before storage and display (homograph
 defense); sane port; path allowed (`/v1` gateways); query allowed but
-secret-shaped params (`key`, `token`, `api_key`) redacted in all logs.
+secret-shaped params redacted in all logs. The minimum set is `key`, `token`,
+`api_key`, plus `access_token`, `refresh_token`, `apikey`, `client_secret`,
+`password`, `authorization`, `auth`, `auth_token`, `id_token`, `secret`,
+`passwd`, `api-key`, matched case-insensitively. Token-counter names such as
+`max_tokens` and `input_tokens` are not secret and stay visible. One shared
+set (`pc_agent.redaction.SECRET_QUERY_KEYS`) drives both structured URL
+redaction and free-text redaction.
 Re-validated on every request (config can change between load and use).
 
 **R4 — HTTPS enforcement (two-flag ladder).**
@@ -356,6 +362,22 @@ Ordered, idempotent, tested:
 2. `shutdown()`: stop accepting new checkouts → wait (bounded grace) for
    in-flight requests → close all clients (`Client.close()` drains pools) →
    idempotent second call is a no-op.
+2a. **Grace bound (explicit policy limit).** `shutdown(grace_s)` requires a
+   finite value in `(0, 30.0]` seconds. The 30 s ceiling is an explicit
+   shutdown policy limit (`MAX_SHUTDOWN_GRACE_S`). It is independent of
+   `TransportLimits.concurrency_wait_s`, which governs checkout waits, not
+   shutdown. Values outside the range, including NaN, are rejected.
+2b. **Expiry.** When the grace period ends, `expire_grace()` moves the pool to
+   `closed` and abandons outstanding checkouts. It does not await them. A late
+   `checkin` is accepted without error and discards the client. After expiry
+   no new checkout is possible.
+2c. **S2 transport responsibility.** Before S2 can dispatch requests through
+   the pool, the transport must: (a) treat every request still in flight at
+   expiry as `outcome_unknown` and record it in the checkpoint; (b) never retry,
+   replay, or fail over such a request automatically (see S0-07 §3 and
+   ADR-009); (c) close or invalidate the underlying connection of each
+   abandoned checkout so that late responses cannot reach caller state; (d)
+   never surface a late response as a committed result.
 3. Process-exit safety net: pool close registered as a last-resort atexit
    hook; exceptions suppressed like the existing `_Safe*Handler` philosophy
    **[FACT: `logging_setup.py` "a logging backend must never crash the

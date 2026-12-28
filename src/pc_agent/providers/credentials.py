@@ -72,7 +72,11 @@ _TARGET_PREFIX = "PCAgent/providers/"
 # Windows Credential Manager constants (winuser.h / wincred.h).
 _CRED_TYPE_GENERIC = 1
 _CRED_PERSIST_LOCAL_MACHINE = 2
-_ERROR_NOT_FOUND = 2
+# ERROR_NOT_FOUND (winerror.h = 1168, "Element not found"): what CredReadW,
+# CredDeleteW and CredEnumerateW return for an absent credential. Do NOT
+# confuse it with ERROR_FILE_NOT_FOUND (2). Value 2 was a defect (round 7):
+# absence was reported as a read failure on real Windows.
+_ERROR_NOT_FOUND = 1168
 
 import ctypes  # noqa: E402  (module-level struct defs are cross-platform)
 
@@ -356,9 +360,13 @@ class WindowsCredentialManager(CredentialStore):
             if size == 0 or not credential.CredentialBlob:
                 return ""
             raw = ctypes.string_at(credential.CredentialBlob, size)
-            return raw.decode("utf-8")
         finally:
             api.CredFree(pointer)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            # Never include the blob or any byte of it in the error.
+            raise CredentialReadError("credential blob is not valid UTF-8", ref=ref) from None
 
     def delete(self, ref: str) -> None:
         _check_ref(ref)

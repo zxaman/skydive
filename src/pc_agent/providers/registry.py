@@ -37,6 +37,7 @@ __all__ = [
     "ConnectionResolution",
     "ProviderAdapterFactory",
     "default_registry",
+    "resolved_connections",
     "validate_providers",
 ]
 
@@ -163,13 +164,41 @@ def default_registry() -> AdapterRegistry:
     return _DEFAULT_REGISTRY
 
 
+_QUARANTINE_REASONS: frozenset[str] = frozenset({"adapter_unknown", "capability_unknown"})
+
+
 @dataclass(frozen=True)
 class ConnectionResolution:
-    """Outcome of adapter resolution for one connection (S0-01 §4)."""
+    """Outcome of adapter resolution for one connection (S0-01 §4).
+
+    ``connection`` is exposed for display (quarantine UI, diagnostics). Never
+    bind an adapter or enter candidate selection from ``connection`` directly:
+    use :func:`resolved_connections`, the single supported consumption path.
+    A resolution is either resolved with no reason, or quarantined with exactly
+    one reason; contradictory states cannot be constructed.
+    """
 
     connection: ConnectionConfig
     resolved: bool
     reason: str | None = None  # "adapter_unknown" | "capability_unknown"
+
+    def __post_init__(self) -> None:
+        if self.resolved and self.reason is not None:
+            raise ValueError("resolved connection cannot carry a quarantine reason")
+        if not self.resolved and self.reason not in _QUARANTINE_REASONS:
+            raise ValueError(f"quarantined connection needs a known reason, got {self.reason!r}")
+
+
+def resolved_connections(
+    resolutions: Sequence[ConnectionResolution],
+) -> tuple[ConnectionConfig, ...]:
+    """The only supported path to connections eligible for binding or selection.
+
+    Quarantined connections (unknown kind or unknown capability) are excluded
+    here by construction; S2 must consume resolutions through this function
+    rather than iterating ``ConnectionResolution.connection`` directly.
+    """
+    return tuple(r.connection for r in resolutions if r.resolved)
 
 
 def validate_providers(
@@ -179,10 +208,12 @@ def validate_providers(
 
     - unknown ``kind`` → quarantined (no raise) + one aggregated
       ``provider_adapter_unknown`` warning event listing known kinds;
+    - known-kind rule violations → ``ConfigError`` (whole load). These run
+      *before* capability quarantine, so an invalid known provider is never
+      masked by an unknown capability;
     - unknown capability strings → quarantined (``capability_unknown``)
       + one aggregated ``provider_capability_unknown`` warning event
-      (S0-02 §2 forward-compat rule);
-    - known-kind rule violations → ``ConfigError`` (whole load).
+      (S0-02 §2 forward-compat rule).
     """
     reg = registry if registry is not None else default_registry()
     resolutions: list[ConnectionResolution] = []
@@ -195,6 +226,7 @@ def validate_providers(
             resolutions.append(ConnectionResolution(conn, False, "adapter_unknown"))
             quarantined_kinds.append(conn.id)
             continue
+        factory.validate_config(conn)  # known-kind rules → ConfigError (never quarantined)
         unknown_caps: list[str] = []
         for model in conn.models:
             _, unknown = parse_capabilities(model.capabilities)
@@ -203,7 +235,6 @@ def validate_providers(
             resolutions.append(ConnectionResolution(conn, False, "capability_unknown"))
             quarantined_caps.append(f"{conn.id} ({', '.join(sorted(set(unknown_caps)))})")
             continue
-        factory.validate_config(conn)  # known-kind rules → ConfigError
         resolutions.append(ConnectionResolution(conn, True, None))
 
     if quarantined_kinds:

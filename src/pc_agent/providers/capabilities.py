@@ -3,9 +3,10 @@
 Capabilities are per ``(connection_id, model_id)`` — never inherited from
 the provider kind (S0-02 §1). Two structures with separate lifetimes:
 
-- :class:`CapabilityEvidence` — persistent; the only serialized form
+- :class:`CapabilityEvidence` — the record shape intended for persistence
   (declared/discovered inputs plus observed confirmations and TTL-bound
-  refutations).
+  refutations). **S1 implements no persistence:** there is no save, load or
+  restart recovery. The registry lives in memory for the process lifetime.
 - :class:`SuspectState` — transient; session-scoped, in-memory only,
   never written to config or state files (S0-02 §3).
 
@@ -77,7 +78,10 @@ def parse_capabilities(values: Iterable[str]) -> tuple[frozenset[Capability], li
 
 
 class CapabilityEvidence(BaseModel):
-    """Persistent evidence record — the only persisted form (S0-02 §3)."""
+    """Evidence record, the only form intended for persistence (S0-02 §3).
+
+    Serializes to JSON for a future store. S1 writes nothing to disk.
+    """
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -96,6 +100,15 @@ class CapabilityEvidence(BaseModel):
             return datetime.fromisoformat(value)
         raise TypeError("at must be a datetime or ISO-8601 string")
 
+    @field_validator("at", mode="after")
+    @classmethod
+    def _require_timezone(cls, value: datetime) -> datetime:
+        """TTL arithmetic needs an unambiguous instant: naive times are refused,
+        never guessed into a timezone."""
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("at must be timezone-aware")
+        return value
+
 
 def evidence_expired(evidence: CapabilityEvidence, *, now: datetime) -> bool:
     """True when a *refuted* record has passed its TTL (S0-02 §5).
@@ -104,12 +117,11 @@ def evidence_expired(evidence: CapabilityEvidence, *, now: datetime) -> bool:
     """
     if evidence.status != "refuted":
         return False
-    at = evidence.at
-    if at.tzinfo is None and now.tzinfo is not None:
-        at = at.replace(tzinfo=now.tzinfo)
-    elif at.tzinfo is not None and now.tzinfo is None:
-        now = now.replace(tzinfo=at.tzinfo)
-    return at + REFUTATION_TTL <= now
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    # Inclusive boundary: a refutation is active while now < at + TTL and
+    # expires exactly at at + TTL.
+    return evidence.at + REFUTATION_TTL <= now
 
 
 @dataclass
@@ -151,6 +163,22 @@ class CapabilityRegistry:
     def evidence_for(self, key: ModelKey) -> list[CapabilityEvidence]:
         return list(self._evidence.get(key, ()))
 
+    def record_success(self, key: ModelKey, capability: Capability, *, now: datetime) -> None:
+        """Record an observed successful exercise of *capability* (S0-02 §4.4).
+
+        Restores a refuted capability when the success is strictly newer than
+        the latest refutation (S0-02 §5 "re-probe success ⇒ restore"), and clears
+        any suspect marker. Callers must pass only capabilities the successful
+        request actually exercised (S5 obligation); S1 cannot verify that.
+        """
+        self.add_evidence(
+            key,
+            CapabilityEvidence(
+                capability=capability, status="supported", source="observed", at=now
+            ),
+        )
+        self.clear_suspect(key, capability)
+
     def mark_suspect(self, key: ModelKey, capability: Capability, *, now: datetime) -> SuspectState:
         """Record (or bump) a session-scoped suspect marker — nothing persisted."""
         bucket = self._suspects.setdefault(key, {})
@@ -171,14 +199,31 @@ class CapabilityRegistry:
     def suspects_for(self, key: ModelKey) -> dict[Capability, SuspectState]:
         return dict(self._suspects.get(key, {}))
 
+    def _is_refuted(self, key: ModelKey, capability: Capability, *, now: datetime) -> bool:
+        """A capability is refuted while its *latest* refutation is unexpired and
+        no observed success is strictly newer than that refutation (S0-02 §5).
+        Equal timestamps keep the refutation (fail-safe precedence)."""
+        records = self._evidence.get(key, ())
+        refutations = [e for e in records if e.capability == capability and e.status == "refuted"]
+        if not refutations:
+            return False
+        latest = max(refutations, key=lambda e: e.at)
+        if evidence_expired(latest, now=now):
+            return False
+        restored = any(
+            e.capability == capability
+            and e.status == "supported"
+            and e.source == "observed"
+            and e.at > latest.at
+            for e in records
+        )
+        return not restored
+
     def effective(self, key: ModelKey, *, now: datetime) -> set[Capability]:
         """``(declared + discovered) minus refuted minus suspect`` (S0-02 §3)."""
         base = set(self._declared.get(key, set())) | set(self._discovered.get(key, set()))
-        refuted = {
-            ev.capability
-            for ev in self._evidence.get(key, ())
-            if ev.status == "refuted" and not evidence_expired(ev, now=now)
-        }
+        candidates = {e.capability for e in self._evidence.get(key, ())}
+        refuted = {c for c in candidates if self._is_refuted(key, c, now=now)}
         suspect = set(self._suspects.get(key, {}))
         return base - refuted - suspect
 
