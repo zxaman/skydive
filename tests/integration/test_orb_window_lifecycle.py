@@ -82,6 +82,21 @@ def _orb_summary(limit: int = 40) -> str:
     return "orb events (tail):\n" + "\n".join(lines)
 
 
+def _primary_diag(primary: subprocess.Popen[str]) -> str:
+    """Stop the primary (if still running) and report its exit state and stderr.
+
+    Runs only on failure. A Python traceback from the show handler, if one was
+    raised, lands in the primary's stderr, which is otherwise never read.
+    """
+    if primary.poll() is None:
+        primary.kill()
+    try:
+        _out, err = primary.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        return "primary stderr: <unavailable: communicate timed out>"
+    return f"primary returncode={primary.returncode}\nprimary stderr (tail):\n{(err or '')[-2000:]}"
+
+
 def _wait_for(predicate, timeout: float) -> list[dict[str, object]]:
     """Poll until *predicate(records)* is non-empty; return the match."""
     deadline = time.monotonic() + timeout
@@ -237,9 +252,13 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
                 if r.get("event") == "orb_window_shown" and r.get("source") == "ipc"
             ]
             time.sleep(0.1)
-        assert len(ipc_second) >= 2, (
-        f"both show requests must be served: {ipc_second}\n" + _orb_summary()
-    )
+        if len(ipc_second) < 2:
+            raise AssertionError(
+                f"both show requests must be served: {ipc_second}\n"
+                + _orb_summary()
+                + "\n"
+                + _primary_diag(primary)
+            )
 
         # Still exactly one window after repeated IPC.
         all_created = [
