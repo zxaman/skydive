@@ -1,6 +1,6 @@
 # ADR-008: Cloud-first multi-provider LLM architecture
 
-- **Status:** Accepted — approved by the project owner (decision B2, 2026-12-29). Numeric defaults in S0-09 §5 accepted as initial, tunable values; the 24-hour pricing-claim TTL must be reviewed against a confirmed provider pricing source before it is relied on for free-only billing decisions.
+- **Status:** Accepted — approved by the project owner (decision B2, 2026-12-29). Amendment A1 (multi-provider connections, priority, failover switch, provider detection) is **proposed and not yet approved**: see [docs/phase3/AMENDMENT-A1-multi-provider-failover.md](../phase3/AMENDMENT-A1-multi-provider-failover.md). No Accepted decision is changed by it. Numeric defaults in S0-09 §5 accepted as initial, tunable values; the 24-hour pricing-claim TTL must be reviewed against a confirmed provider pricing source before it is relied on for free-only billing decisions.
 - **Date:** 2026-12-19
 - **Phase:** 3 — LLM Integration · Sprint 3.0 · task S0
 - **Extends:** ADR-002 (configuration & logging), ADR-003 (repository layout & dependency policy), ADR-006 (single-instance & lifecycle)

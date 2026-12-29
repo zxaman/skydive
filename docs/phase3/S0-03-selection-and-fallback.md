@@ -1,6 +1,6 @@
 # S0-03 — Provider selection and fallback specification
 
-**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D6/D7/D10.
+**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Specifies ADR-008 D6/D7/D10.
 **[FACT]** = repository evidence · **[REC]** = proposal.
 
 ## 1. Candidate pipeline
@@ -74,6 +74,8 @@ Per request, within `FailoverConfig` budgets (`max_attempts`,
 | Billing `402` / `insufficient_balance` | **freeze** (`paid_detected`, S0-04 D2) — no advance under `free_only` | No |
 | `NoCandidateError` | abort with explicit "no eligible candidate" | — |
 | Budget exhausted / all candidates failed | abort with attempt ledger attached | — |
+
+> **Proposed (Amendment A1-10, not yet approved):** add a row `UserCancelled` (user pressed Stop/Cancel) → **abort**; no retry, no advance, no circuit change, no refutation. Also proposed: a `failover.enabled` switch (A1-07). When disabled, only the primary is attempted. See [A1](AMENDMENT-A1-multi-provider-failover.md) §6.
 
 Any error class not listed in this table follows the **Failover
 permitted?** column of [S0-08](S0-08-api-normalization.md) §6, which is

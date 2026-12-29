@@ -1,6 +1,6 @@
 # S0-01 — Provider, connection, account and model configuration design
 
-**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D3/D5/D7.
+**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Specifies ADR-008 D3/D5/D7.
 Repository facts marked **[FACT]**; proposals marked **[REC]**.
 
 ## 1. Concepts and identity

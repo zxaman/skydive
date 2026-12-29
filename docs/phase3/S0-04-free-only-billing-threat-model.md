@@ -1,6 +1,6 @@
 # S0-04 — Free-only billing policy and threat model
 
-**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D7.
+**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Specifies ADR-008 D7.
 **[FACT]** = repository evidence · **[REC]** = proposal.
 
 ## 1. Principle

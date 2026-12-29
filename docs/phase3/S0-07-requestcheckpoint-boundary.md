@@ -1,6 +1,6 @@
 # S0-07 — RequestCheckpoint contract and Phase 3 / Phase 4 responsibility boundary
 
-**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D10.
+**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Specifies ADR-008 D10.
 **[FACT]** = repository evidence · **[REC]** = proposal.
 
 ## 1. Two continuity concepts — kept separate
