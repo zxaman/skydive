@@ -109,6 +109,11 @@ class ConnectionConfig(BaseModel):
     billing_consent: Literal["free_only", "allow_credits", "allow_paid"] = "free_only"
     priority: int = 100
     enabled: bool = True
+    #: Exactly one enabled connection is primary; the rest are secondary.
+    #: Enforced by ProvidersConfig (MVP provider management, no failover yet).
+    role: Literal["primary", "secondary"] = "secondary"
+    #: The model the user chose for this provider (kept per connection).
+    selected_model: str | None = Field(default=None, min_length=1, max_length=128)
     models: list[ModelConfig]
 
     @field_validator("credential_ref")
@@ -138,18 +143,6 @@ class FailoverConfig(BaseModel):
     backoff_base_s: float = 0.5
 
 
-class ActiveSelection(BaseModel):
-    """The connection and model the user chose in Settings (MVP M2).
-
-    Additive and optional. Stores identifiers only, never a credential.
-    """
-
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-    connection_id: str = Field(pattern=SLUG_PATTERN)
-    model_id: str = Field(min_length=1)
-
-
 class ProvidersConfig(BaseModel):
     """Root of the additive ``AppConfig.providers`` section (S0-01 §2)."""
 
@@ -159,23 +152,47 @@ class ProvidersConfig(BaseModel):
     selection: SelectionConfig = Field(default_factory=SelectionConfig)
     failover: FailoverConfig = Field(default_factory=FailoverConfig)
     items: list[ConnectionConfig] = Field(default_factory=list)
-    active: ActiveSelection | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_and_heal_roles(cls, data: object) -> object:
+        """Upgrade the MVP M2 ``active`` field and repair primary election.
+
+        - Legacy ``active: {connection_id, model_id}`` becomes that connection's
+          ``role="primary"`` and ``selected_model``. The key is then removed, so
+          files written by M2 keep loading and are rewritten in the new shape.
+        - Disabled connections are never primary.
+        - When enabled connections exist but none is primary, the first enabled
+          one is promoted. This repairs a file edited by hand; it is not failover.
+        """
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        legacy = data.pop("active", None)
+        items = data.get("items")
+        if not isinstance(items, list):
+            return data
+        items = [dict(item) if isinstance(item, dict) else item for item in items]
+        data["items"] = items
+        if isinstance(legacy, dict):
+            for item in items:
+                if isinstance(item, dict) and item.get("id") == legacy.get("connection_id"):
+                    item["role"] = "primary"
+                    item["selected_model"] = legacy.get("model_id")
+        for item in items:
+            if isinstance(item, dict) and item.get("enabled", True) is False:
+                item["role"] = "secondary"
+        enabled = [item for item in items if isinstance(item, dict) and item.get("enabled", True)]
+        if enabled and not any(item.get("role") == "primary" for item in enabled):
+            enabled[0]["role"] = "primary"
+        return data
 
     @model_validator(mode="after")
-    def _active_points_at_enabled_model(self) -> ProvidersConfig:
-        """The active selection must name an enabled model on an enabled connection."""
-        if self.active is None:
-            return self
-        conn = next((c for c in self.items if c.id == self.active.connection_id), None)
-        if conn is None:
-            raise ValueError(f"active connection {self.active.connection_id!r} is not configured")
-        if not conn.enabled:
-            raise ValueError(f"active connection {conn.id!r} is disabled")
-        model = next((m for m in conn.models if m.model_id == self.active.model_id), None)
-        if model is None or not model.enabled:
-            raise ValueError(
-                f"active model {self.active.model_id!r} is not an enabled model of {conn.id!r}"
-            )
+    def _single_primary(self) -> ProvidersConfig:
+        """At most one enabled connection may be primary (ambiguity is an error)."""
+        primaries = [c.id for c in self.items if c.enabled and c.role == "primary"]
+        if len(primaries) > 1:
+            raise ValueError(f"more than one primary provider: {primaries!r}")
         return self
 
     @model_validator(mode="after")

@@ -1,27 +1,60 @@
-"""Settings persistence for the provider panel (MVP M2). Qt-free.
+"""Provider settings persistence for the Settings dialog (Qt-free).
 
 The dialog calls this controller and never touches files, the credential
-store, or HTTP directly. Every save goes through :class:`AppConfig.save`
-(atomic temp-file + rename, existing precedent). Keys go only to the
-credential store; the config file receives the opaque ref.
+store, or HTTP directly. Configuration is written through
+:func:`save_provider_items`, which changes only the ``providers.items`` list and
+never writes environment overrides. Keys go only to the credential store;
+the config holds the opaque ref.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 from pathlib import Path
 
-from pc_agent.config.settings import AppConfig
-from pc_agent.providers.config import ProvidersConfig
-from pc_agent.providers.credentials import CredentialService, select_credential_store
+from pc_agent.config.settings import AppConfig, config_file_path, save_provider_items
+from pc_agent.errors import ConfigError
+from pc_agent.providers.catalog import CATALOG, ProviderSpec
+from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
+from pc_agent.providers.credentials import (
+    CredentialError,
+    CredentialService,
+    select_credential_store,
+)
 from pc_agent.providers.setup import (
     ConnectionTestResult,
-    ensure_openai_connection,
+    SetupError,
+    add_provider,
+    remove_provider,
     run_connection_test,
     select_model,
+    set_primary,
     store_api_key,
 )
 
 __all__ = ["SettingsController"]
+
+
+_UNREADABLE = SetupError(
+    "The configuration file could not be read. Provider settings are read-only until it is fixed."
+)
+
+
+def _file_is_json_object(path: Path) -> bool:
+    """True when *path* is missing, empty, or a JSON object. False otherwise."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        return isinstance(json.loads(raw), dict)
+    except json.JSONDecodeError:
+        return False
 
 
 class SettingsController:
@@ -42,31 +75,92 @@ class SettingsController:
     def credentials(self) -> CredentialService:
         return self._credentials
 
-    def load_providers(self) -> ProvidersConfig:
-        return ensure_openai_connection(AppConfig.load(self._config_path).providers)
+    @staticmethod
+    def catalog() -> tuple[ProviderSpec, ...]:
+        return CATALOG
 
-    def _save_providers(self, providers: ProvidersConfig) -> None:
-        # providers is already validated by the setup functions; model_copy avoids
-        # re-running settings sources (environment variables) on save.
-        current = AppConfig.load(self._config_path)
-        current.model_copy(update={"providers": providers}).save(self._config_path)
+    def load(self) -> ProvidersConfig:
+        """Current provider configuration. Raises SetupError if the file cannot be read.
+
+        ``AppConfig.load`` quietly falls back to defaults when the file is corrupt.
+        Settings must not show that empty fallback, because saving from it would
+        overwrite the user's providers. The file is therefore checked first.
+        """
+        target = self._config_path if self._config_path is not None else config_file_path()
+        if not _file_is_json_object(target):
+            raise _UNREADABLE
+        try:
+            return AppConfig.load(self._config_path).providers
+        except ConfigError:
+            raise _UNREADABLE from None
+
+    def _persist(self, providers: ProvidersConfig) -> None:
+        # Only the connection list is written; env overrides and other keys stay out of the file.
+        try:
+            save_provider_items(providers.items, self._config_path)
+        except (ConfigError, OSError):
+            raise SetupError("The configuration could not be saved. Nothing was changed.") from None
+
+    def connection_for(self, connection_id: str) -> ConnectionConfig | None:
+        return next((c for c in self.load().items if c.id == connection_id), None)
+
+    # -- configuration edits -------------------------------------------------
+
+    def add_provider(self, kind: str) -> str:
+        """Add a provider with an adapter. Returns its connection id."""
+        providers = add_provider(self.load(), kind)
+        self._persist(providers)
+        return next(c.id for c in providers.items if c.kind == kind)
 
     def save_api_key(self, connection_id: str, secret: str) -> None:
-        """Store the key in the credential store and persist only its ref."""
-        providers = store_api_key(self.load_providers(), connection_id, secret, self._credentials)
-        self._save_providers(providers)
+        """Store the key and reference it from the connection.
+
+        If the configuration cannot be saved after a new credential was
+        created, that new credential is deleted, so no orphan key remains.
+        """
+        providers = self.load()
+        before = next((c for c in providers.items if c.id == connection_id), None)
+        if before is None:
+            raise SetupError("unknown provider")
+        had_ref = before.credential_ref is not None
+        updated = store_api_key(providers, connection_id, secret, self._credentials)
+        new_ref = next(c for c in updated.items if c.id == connection_id).credential_ref
+        try:
+            self._persist(updated)
+        except SetupError:
+            if not had_ref and new_ref is not None:
+                self._best_effort_delete(new_ref)
+            raise SetupError(
+                "The configuration could not be saved, so the key was not kept."
+            ) from None
+
+    def replace_api_key(self, connection_id: str, secret: str) -> None:
+        """Same rule as first entry: validated, stored in place, ref unchanged."""
+        self.save_api_key(connection_id, secret)
+
+    def set_primary(self, connection_id: str) -> None:
+        self._persist(set_primary(self.load(), connection_id))
 
     def choose_model(self, connection_id: str, model_id: str) -> None:
-        self._save_providers(select_model(self.load_providers(), connection_id, model_id))
+        self._persist(select_model(self.load(), connection_id, model_id))
+
+    def remove_provider(self, connection_id: str) -> None:
+        """Remove the provider. The config is saved first, then its key is deleted."""
+        providers, ref = remove_provider(self.load(), connection_id)
+        self._persist(providers)
+        if ref is not None:
+            self._best_effort_delete(ref)
+
+    def _best_effort_delete(self, ref: str) -> None:
+        # The provider is already removed from configuration. If the key cannot
+        # be deleted it may remain in Credential Manager; nothing secret is shown.
+        with contextlib.suppress(CredentialError):
+            self._credentials.delete(ref)
+
+    # -- connection test (network; call off the UI thread) ---------------------
 
     def test_connection(self, connection_id: str) -> ConnectionTestResult:
-        """Blocking network call. Callers run it off the UI thread."""
-        providers = self.load_providers()
-        conn = next((c for c in providers.items if c.id == connection_id), None)
+        conn = self.connection_for(connection_id)
         if conn is None:
             raise KeyError(connection_id)
-        active = providers.active
-        model_id = (
-            active.model_id if active is not None and active.connection_id == conn.id else None
-        )
-        return run_connection_test(conn, self._credentials, model_id=model_id)
+        return run_connection_test(conn, self._credentials, model_id=conn.selected_model)

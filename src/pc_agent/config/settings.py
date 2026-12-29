@@ -255,3 +255,58 @@ class AppConfig(BaseSettings):
                 os.unlink(tmp_name)
             raise
         return target
+
+
+def save_provider_items(items: Sequence[ConnectionConfig], path: Path | None = None) -> Path:
+    """Write the provider connection list, changing nothing else on disk.
+
+    ``AppConfig.save`` writes the environment-merged model. A ``PC_AGENT_*``
+    override would then be copied into the file and look like a saved
+    setting. This function reads the raw file, replaces only
+    ``providers.items``, keeps the file's other ``providers`` keys as they are,
+    and drops the legacy MVP M2 ``active`` key. Its value is migrated into the
+    per-connection fields, so keeping it would undo the user's latest choice
+    on the next load.
+
+    The result is validated before anything is written, and the write is atomic.
+
+    Raises:
+        ConfigError: the file is not a JSON object, cannot be parsed, or the
+            result would be invalid. The file is left unchanged.
+    """
+    target = path if path is not None else config_file_path()
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = ""
+    except OSError as exc:
+        raise ConfigError("configuration file could not be read; it was not changed") from exc
+    try:
+        parsed: Any = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise ConfigError("configuration file is not valid JSON; it was not changed") from exc
+    if not isinstance(parsed, dict):
+        raise ConfigError("configuration file is not a JSON object; it was not changed")
+    existing = parsed.get("providers")
+    providers_raw: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    providers_raw.pop("active", None)
+    providers_raw["items"] = [item.model_dump(mode="json") for item in items]
+    try:
+        ProvidersConfig.model_validate(providers_raw)
+    except ValidationError as exc:
+        raise ConfigError("provider configuration would be invalid; it was not saved") from exc
+    parsed["providers"] = providers_raw
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(parsed, handle, indent=2, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return target

@@ -1,27 +1,35 @@
-"""Provider setup logic for Settings (Phase 3 MVP M2). Qt-free and offline-testable.
+"""Provider configuration logic for Settings (Qt-free, offline-testable).
 
-- :func:`store_api_key` writes the key to the credential store and keeps only
-  the opaque ref in configuration (S0-06). The key is never returned, logged,
-  or written to the config file.
-- :func:`select_model` records the chosen connection and model.
-- :func:`run_connection_test` checks that the key works and that the chosen
-  model is visible. It returns a fixed status and a fixed message. It never
-  includes provider text, request bodies, or the key.
+Every function that changes configuration takes a :class:`ProvidersConfig`
+and returns a new, re-validated one. The input is never mutated.
 
-Every function that changes configuration returns a new, re-validated
-:class:`ProvidersConfig`. The input is never mutated.
+- Keys go only to the credential store (S0-06). Configuration keeps the
+  opaque ``credential_ref`` and nothing else.
+- Each provider has its own key rules (:mod:`pc_agent.providers.catalog`)
+  and its own model selection (``ConnectionConfig.selected_model``).
+- Exactly one enabled provider is primary. Adding a provider makes it
+  secondary once a primary exists. There is no automatic failover.
+- The connection test is read-only (lists models, sends no prompt). It runs
+  only for providers with an adapter. Its results carry fixed text and the
+  HTTP status code, never provider text, request data, or the key.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 import httpx
 
 from pc_agent.errors import ConfigError
-from pc_agent.providers.config import ConnectionConfig, ModelConfig, ProvidersConfig
+from pc_agent.providers.catalog import (
+    KeyFormatError,
+    ProviderSpec,
+    get_spec,
+    validate_api_key,
+)
+from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
 from pc_agent.providers.credentials import (
     CredentialError,
     CredentialNotFoundError,
@@ -34,7 +42,6 @@ from pc_agent.providers.errors import (
     QuotaExceededError,
     RateLimitError,
     ServerError,
-    UnexpectedRedirectError,
     UrlValidationError,
 )
 from pc_agent.providers.errors import TimeoutError as ProviderTimeoutError
@@ -45,16 +52,16 @@ __all__ = [
     "DEFAULT_OPENAI_CONNECTION_ID",
     "ConnectionTestResult",
     "SetupError",
-    "ensure_openai_connection",
+    "add_provider",
+    "remove_provider",
     "run_connection_test",
     "select_model",
+    "set_primary",
     "store_api_key",
 ]
 
 DEFAULT_OPENAI_CONNECTION_ID = "openai-default"
 
-_MAX_KEY_CHARS = 512
-_KEY_FORBIDDEN = re.compile(r"[\s\x00-\x1f\x7f]")
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 
 ConnectionStatus = Literal[
@@ -68,25 +75,26 @@ ConnectionStatus = Literal[
     "network_failed",
     "destination_refused",
     "configuration_invalid",
+    "adapter_unavailable",
     "provider_unavailable",
     "provider_error",
 ]
 
-#: Fixed user-facing messages. Provider text is never shown, so nothing
-#: sensitive can reach the screen through this path.
+#: Fixed user-facing messages. Provider text is never shown.
 _MESSAGES: dict[str, str] = {
-    "ok": "Connected to the provider.",
+    "ok": "Connected. The provider accepted this API key.",
     "model_unavailable": "The selected model is not visible to this API key.",
-    "key_missing": "No API key is stored for this connection.",
-    "key_unreadable": "The API key could not be read from Credential Manager.",
-    "auth_failed": "The provider rejected this API key.",
+    "key_missing": "No API key is saved for this provider.",
+    "key_unreadable": "The API key could not be read from Windows Credential Manager.",
+    "auth_failed": "The provider rejected this API key (HTTP {code}).",
     "quota_or_billing": "This account has no available quota or billing balance.",
     "rate_limited": "The provider is rate-limiting requests. Try again later.",
     "network_failed": "Could not reach the provider. Check the internet connection.",
     "destination_refused": "The provider address was refused by the local safety policy.",
     "configuration_invalid": "The provider configuration is invalid.",
-    "provider_unavailable": "The provider is temporarily unavailable.",
-    "provider_error": "The provider returned an unexpected response.",
+    "adapter_unavailable": "This provider has no working adapter in this build.",
+    "provider_unavailable": "The provider is temporarily unavailable (HTTP {code}).",
+    "provider_error": "The provider returned an unexpected response (HTTP {code}).",
 }
 
 
@@ -99,6 +107,7 @@ class ConnectionTestResult:
     status: ConnectionStatus
     message: str
     models: tuple[str, ...] = ()
+    http_status: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -108,41 +117,77 @@ class ConnectionTestResult:
 # -- configuration edits (pure) ----------------------------------------------
 
 
-def _revalidate(
-    providers: ProvidersConfig, items: list[ConnectionConfig], active: Any
-) -> ProvidersConfig:
+def _revalidate(providers: ProvidersConfig, items: list[ConnectionConfig]) -> ProvidersConfig:
     """Rebuild a ProvidersConfig through validation so every edit is re-checked."""
     data = providers.model_dump(mode="python")
     data["items"] = [item.model_dump(mode="python") for item in items]
-    data["active"] = active
     try:
         return ProvidersConfig.model_validate(data)
     except ValueError as exc:
         raise SetupError("provider configuration would be invalid") from exc
 
 
-def ensure_openai_connection(providers: ProvidersConfig) -> ProvidersConfig:
-    """Add the default OpenAI connection if none exists."""
-    if any(item.kind == OPENAI_KIND for item in providers.items):
-        return providers
-    default = ConnectionConfig(
-        id=DEFAULT_OPENAI_CONNECTION_ID,
-        kind=OPENAI_KIND,
-        label="OpenAI",
-        models=[],
-    )
-    return _revalidate(providers, [*providers.items, default], _active_dump(providers))
-
-
 def _find(providers: ProvidersConfig, connection_id: str) -> ConnectionConfig:
     for item in providers.items:
         if item.id == connection_id:
             return item
-    raise SetupError("unknown connection")
+    raise SetupError("unknown provider")
 
 
-def _active_dump(providers: ProvidersConfig) -> Any:
-    return None if providers.active is None else providers.active.model_dump(mode="python")
+def _spec_for(conn: ConnectionConfig) -> ProviderSpec:
+    spec = get_spec(conn.kind)
+    if spec is None:
+        raise SetupError("unknown provider")
+    return spec
+
+
+def add_provider(providers: ProvidersConfig, kind: str) -> ProvidersConfig:
+    """Add a provider. Refused unless its adapter exists in this build.
+
+    The first enabled provider becomes primary; later ones are secondary.
+    """
+    spec = get_spec(kind)
+    if spec is None:
+        raise SetupError("unknown provider")
+    if not spec.adapter_available:
+        raise SetupError("this provider has no adapter in this build")
+    if any(item.kind == kind for item in providers.items):
+        raise SetupError("this provider is already configured")
+    has_primary = any(c.enabled and c.role == "primary" for c in providers.items)
+    new = ConnectionConfig(
+        id=spec.default_connection_id,
+        kind=kind,
+        label=spec.display_name,
+        enabled=True,
+        role="secondary" if has_primary else "primary",
+        models=[],
+    )
+    return _revalidate(providers, [*providers.items, new])
+
+
+def set_primary(providers: ProvidersConfig, connection_id: str) -> ProvidersConfig:
+    """Make *connection_id* the only primary. It must be enabled."""
+    target = _find(providers, connection_id)
+    if not target.enabled:
+        raise SetupError("a disabled provider cannot be primary")
+    items = [
+        item.model_copy(update={"role": "primary" if item.id == connection_id else "secondary"})
+        for item in providers.items
+    ]
+    return _revalidate(providers, items)
+
+
+def remove_provider(
+    providers: ProvidersConfig, connection_id: str
+) -> tuple[ProvidersConfig, str | None]:
+    """Remove a provider. Returns the new config and the credential ref to delete.
+
+    If the removed provider was primary, the first remaining enabled provider
+    is promoted. The caller saves the config first, then deletes the key.
+    """
+    target = _find(providers, connection_id)
+    remaining = [item for item in providers.items if item.id != connection_id]
+    return _revalidate(providers, remaining), target.credential_ref
 
 
 def store_api_key(
@@ -151,15 +196,17 @@ def store_api_key(
     secret: str,
     credentials: CredentialService,
 ) -> ProvidersConfig:
-    """Store *secret* and reference it from the connection. Returns the new config.
+    """Validate and store *secret* for the connection. Returns the new config.
 
-    A first save creates a ref. Later saves rotate the same ref in place, so
-    the config never changes its reference when the key changes.
+    The key format is checked for this provider first. A first save creates a
+    ref. Later saves overwrite the same secret in place, so the ref never
+    changes.
     """
-    cleaned = secret.strip()
-    if not cleaned or len(cleaned) > _MAX_KEY_CHARS or _KEY_FORBIDDEN.search(cleaned):
-        raise SetupError("the API key format is invalid")
     conn = _find(providers, connection_id)
+    try:
+        cleaned = validate_api_key(_spec_for(conn), secret)
+    except KeyFormatError as exc:
+        raise SetupError(str(exc)) from None
     try:
         if conn.credential_ref is None:
             ref = credentials.create(cleaned)
@@ -167,28 +214,51 @@ def store_api_key(
             credentials.rotate(conn.credential_ref, cleaned)
             ref = conn.credential_ref
     except CredentialError as exc:
-        raise SetupError("the API key could not be stored") from exc
+        raise SetupError("the API key could not be stored in Windows Credential Manager") from exc
     updated = conn.model_copy(update={"credential_ref": ref})
     items = [updated if item.id == connection_id else item for item in providers.items]
-    return _revalidate(providers, items, _active_dump(providers))
+    return _revalidate(providers, items)
 
 
 def select_model(providers: ProvidersConfig, connection_id: str, model_id: str) -> ProvidersConfig:
-    """Make *model_id* the active selection on *connection_id*."""
+    """Save the model chosen for this provider. Each provider keeps its own choice."""
     cleaned = model_id.strip()
     if not _MODEL_ID.fullmatch(cleaned):
         raise SetupError("the model identifier is invalid")
     conn = _find(providers, connection_id)
-    models = list(conn.models)
-    if not any(model.model_id == cleaned for model in models):
-        models.append(ModelConfig(model_id=cleaned, capabilities=["text"]))
-    updated = conn.model_copy(update={"models": models})
+    updated = conn.model_copy(update={"selected_model": cleaned})
     items = [updated if item.id == connection_id else item for item in providers.items]
-    active = {"connection_id": connection_id, "model_id": cleaned}
-    return _revalidate(providers, items, active)
+    return _revalidate(providers, items)
 
 
 # -- connection test (network; run off the UI thread) ------------------------
+
+
+def _with_code(status: ConnectionStatus, code: int | None) -> str:
+    text = _MESSAGES[status]
+    return text.format(code=code if code is not None else "n/a") if "{code}" in text else text
+
+
+def _result(
+    status: ConnectionStatus, models: tuple[str, ...] = (), code: int | None = None
+) -> ConnectionTestResult:
+    return ConnectionTestResult(
+        status=status,
+        message=_with_code(status, code),
+        models=models,
+        http_status=code,
+    )
+
+
+def _from_provider_error(exc: ProviderError) -> ConnectionTestResult:
+    code = exc.status_code
+    if isinstance(exc, QuotaExceededError | BillingError):
+        return _result("quota_or_billing", code=code)
+    if isinstance(exc, RateLimitError):
+        return _result("rate_limited", code=code)
+    if isinstance(exc, ServerError):
+        return _result("provider_unavailable", code=code)
+    return _result("provider_error", code=code)
 
 
 def run_connection_test(
@@ -199,13 +269,16 @@ def run_connection_test(
     resolver: Resolver = _default_resolver,
     http_transport: httpx.BaseTransport | None = None,
 ) -> ConnectionTestResult:
-    """Verify the key and model visibility. Read-only: lists models, sends no prompt."""
+    """Verify the saved key and list models. Read-only: sends no prompt.
 
-    def fail(status: ConnectionStatus, models: tuple[str, ...] = ()) -> ConnectionTestResult:
-        return ConnectionTestResult(status=status, message=_MESSAGES[status], models=models)
-
+    Only providers with an adapter are called. Any other provider returns
+    ``adapter_unavailable`` without any network activity.
+    """
+    spec = get_spec(conn.kind)
+    if spec is None or not spec.adapter_available or conn.kind != OPENAI_KIND:
+        return _result("adapter_unavailable")
     if conn.credential_ref is None:
-        return fail("key_missing")
+        return _result("key_missing")
     try:
         adapter = OpenAIAdapter(
             conn,
@@ -214,29 +287,28 @@ def run_connection_test(
             http_transport=http_transport,
         )
     except (UrlValidationError, ConfigError):
-        return fail("configuration_invalid")
+        return _result("configuration_invalid")
     try:
         models = adapter.list_models()
     except CredentialNotFoundError:
-        return fail("key_missing")
+        return _result("key_missing")
     except CredentialError:
-        return fail("key_unreadable")
+        return _result("key_unreadable")
     except DestinationPolicyError:
-        return fail("destination_refused")
-    except AuthError:
-        return fail("auth_failed")
-    except (QuotaExceededError, BillingError):
-        return fail("quota_or_billing")
-    except RateLimitError:
-        return fail("rate_limited")
+        return _result("destination_refused")
+    except AuthError as exc:
+        return _result("auth_failed", code=exc.status_code or 401)
     except ProviderTimeoutError:
-        return fail("network_failed")
-    except ServerError:
-        return fail("provider_unavailable")
-    except (UnexpectedRedirectError, ProviderError):
-        return fail("provider_error")
+        # Must precede ProviderError: TimeoutError is a ProviderError subclass.
+        return _result("network_failed")
+    except ProviderError as exc:
+        # A bare 401/403 is ambiguous for failover, but for this read-only test
+        # a 401/403 on the model list is still a rejected key.
+        if exc.status_code in (401, 403):
+            return _result("auth_failed", code=exc.status_code)
+        return _from_provider_error(exc)
     finally:
         adapter.close()
     if model_id is not None and model_id not in models:
-        return fail("model_unavailable", models)
+        return _result("model_unavailable", models)
     return ConnectionTestResult(status="ok", message=_MESSAGES["ok"], models=models)
