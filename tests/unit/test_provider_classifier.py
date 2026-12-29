@@ -323,6 +323,148 @@ def test_allowlisted_codes_are_kept_verbatim() -> None:
     assert result.error.error_code == "quota_exceeded"
 
 
+# --- TransportAttempt state machine: no backward moves, no false proof -------
+
+_ALL_PHASES = (
+    TransportPhase.POOL,
+    TransportPhase.CONNECT,
+    TransportPhase.WRITE,
+    TransportPhase.SEND,
+    TransportPhase.READ,
+)
+
+
+def test_attempt_rejects_backward_and_repeated_phases() -> None:
+    for earlier_index, earlier in enumerate(_ALL_PHASES):
+        for later in _ALL_PHASES[: earlier_index + 1]:
+            attempt = TransportAttempt()
+            attempt.enter(earlier)
+            with pytest.raises(RuntimeError):
+                attempt.enter(later)
+
+
+def test_attempt_cannot_be_advanced_or_failed_after_close() -> None:
+    attempt = TransportAttempt()
+    attempt.enter(TransportPhase.READ)
+    attempt.succeed()
+    with pytest.raises(RuntimeError):
+        attempt.enter(TransportPhase.READ)
+    with pytest.raises(RuntimeError):
+        attempt.succeed()
+    with pytest.raises(RuntimeError):
+        attempt.fail()
+
+
+def test_success_cannot_close_before_read() -> None:
+    for phase in _ALL_PHASES[:-1]:
+        attempt = TransportAttempt()
+        attempt.enter(phase)
+        with pytest.raises(RuntimeError):
+            attempt.succeed()
+
+
+def test_proof_is_refused_in_read_and_pool_for_every_path() -> None:
+    """Exhaustive: no path that ends in READ or POOL can claim non-delivery."""
+    for end in (TransportPhase.POOL, TransportPhase.READ):
+        attempt = TransportAttempt()
+        attempt.enter(end)
+        with pytest.raises(ValueError):
+            attempt.fail(non_delivery_proven=True)
+
+
+def test_send_proof_requires_write_to_have_been_entered() -> None:
+    """Skipping WRITE (CONNECT straight to SEND) cannot support a SEND proof."""
+    skipped = TransportAttempt()
+    skipped.enter(TransportPhase.CONNECT)
+    skipped.enter(TransportPhase.SEND)
+    with pytest.raises(ValueError):
+        skipped.fail(non_delivery_proven=True)
+    # The same claim after a real WRITE is accepted.
+    walked = TransportAttempt()
+    walked.enter(TransportPhase.CONNECT)
+    walked.enter(TransportPhase.WRITE)
+    walked.enter(TransportPhase.SEND)
+    failure = walked.fail(non_delivery_proven=True)
+    assert failure.non_delivery_proven is True
+
+
+def test_skipped_states_never_add_proof_by_themselves() -> None:
+    """A forward skip is allowed, but without an explicit transport claim the
+    failure stays uncertain; the state machine never invents proof."""
+    attempt = TransportAttempt()
+    attempt.enter(TransportPhase.SEND)  # skips POOL, CONNECT, WRITE
+    failure = attempt.fail()
+    assert failure.non_delivery_proven is False
+    assert classify_transport_failure(failure).outcome_unknown is True
+
+
+def test_exhaustive_paths_only_accept_proof_on_legal_states() -> None:
+    """Every increasing path and every failing phase: proof accepted iff legal.
+
+    Legal means CONNECT or WRITE, or SEND with WRITE on the path. Anything
+    else must be refused, and an accepted failure is never outcome-unknown
+    unless it is POOL, READ, or an unproven WRITE/SEND.
+    """
+    import itertools
+
+    for size in range(1, len(_ALL_PHASES) + 1):
+        for path in itertools.combinations(_ALL_PHASES, size):
+            last = path[-1]
+            attempt = TransportAttempt()
+            for step in path:
+                attempt.enter(step)
+            legal = last in (TransportPhase.CONNECT, TransportPhase.WRITE) or (
+                last is TransportPhase.SEND and TransportPhase.WRITE in path
+            )
+            try:
+                failure = attempt.fail(non_delivery_proven=True)
+            except ValueError:
+                assert not legal, path
+                continue
+            assert legal, path
+            error = classify_transport_failure(failure)
+            expected_unknown = (
+                last not in (TransportPhase.CONNECT,) and not failure.non_delivery_proven
+            )
+            assert error.outcome_unknown is expected_unknown, path
+
+
+# --- ambiguous 404: explicit policy (Slice 1 decision) -----------------------
+
+
+@pytest.mark.parametrize("code", [None, "invalid_request_error", "insufficient_quota"])
+def test_404_without_model_code_is_ambiguous_and_conservative(code: str | None) -> None:
+    """Policy: a 404 without model_not_found is ambiguous.
+
+    Restrictions asserted: no retry, no failover, and no capability refutation.
+    """
+    result = classify_http_status(404, error_code=code)
+    assert result is not None
+    assert type(result.error) is InvalidRequestError
+    assert result.ambiguous is True
+    policy = policy_for(result.error)
+    assert policy.retry_same is False
+    assert policy.failover is False
+    assert policy.refutes_capability is False
+
+
+def test_404_with_model_not_found_is_model_unavailable_without_refutation() -> None:
+    """Policy: even the recognised code does not refute in Slice 1.
+
+    Refutation needs the S5 four-condition gate, so a 404 with model_not_found
+    maps to ModelUnavailableError, which carries no retry, no failover, and
+    no refutation.
+    """
+    result = classify_http_status(404, error_code="model_not_found")
+    assert result is not None
+    assert type(result.error) is ModelUnavailableError
+    assert result.ambiguous is False
+    policy = policy_for(result.error)
+    assert policy.retry_same is False
+    assert policy.failover is False
+    assert policy.refutes_capability is False
+
+
 def _sample(cls: type[ProviderError]) -> ProviderError:
     if cls is ProviderTimeoutError:
         return ProviderTimeoutError(outcome_unknown=True)

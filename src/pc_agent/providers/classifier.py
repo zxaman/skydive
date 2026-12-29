@@ -143,10 +143,16 @@ class TransportAttempt:
     a phase is the only way to advance, and :meth:`fail` takes the phase from
     the current state, so the phase cannot be chosen by the caller. A finished
     or failed attempt cannot be reused.
+
+    Forward skips are allowed (a pooled connection skips CONNECT). They do not
+    create proof: ``non_delivery_proven`` is still the transport's claim, and a
+    SEND-phase claim additionally requires that WRITE was entered in this
+    attempt. A skipped WRITE therefore cannot support a SEND-phase proof.
     """
 
     def __init__(self) -> None:
         self._phase: TransportPhase | None = None
+        self._entered: set[TransportPhase] = set()
         self._closed = False
 
     @property
@@ -167,6 +173,7 @@ class TransportAttempt:
                 f"transport phase cannot move from {self._phase.value!r} to {phase.value!r}"
             )
         self._phase = phase
+        self._entered.add(phase)
 
     def succeed(self) -> None:
         """Close the attempt after the response was read completely."""
@@ -184,6 +191,12 @@ class TransportAttempt:
             raise RuntimeError("cannot fail before a transport phase is entered")
         if non_delivery_proven and self._phase not in _NON_DELIVERY_PROVABLE:
             raise ValueError(f"non-delivery cannot be proven in phase {self._phase.value!r}")
+        if (
+            non_delivery_proven
+            and self._phase is TransportPhase.SEND
+            and TransportPhase.WRITE not in self._entered
+        ):
+            raise ValueError("non-delivery at SEND requires that WRITE was entered")
         self._closed = True
         return TransportFailure(self._phase, non_delivery_proven, _token=_TRACKER_TOKEN)
 
