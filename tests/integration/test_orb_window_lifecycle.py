@@ -97,6 +97,30 @@ def _primary_diag(primary: subprocess.Popen[str]) -> str:
     return f"primary returncode={primary.returncode}\nprimary stderr (tail):\n{(err or '')[-2000:]}"
 
 
+def _raw_log_report(limit: int = 60) -> str:
+    """Raw tail of the test's log file, with unparseable lines marked.
+
+    _events() silently skips lines that are not valid JSON. If two processes
+    append at the same moment, a line can be overwritten or merged, and the
+    event then vanishes from the parsed view. This shows the raw lines so
+    such damage is visible. Diagnostics only.
+    """
+    path = _log_path()
+    if not path.exists():
+        return f"log file: {path} (missing)"
+    raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    out = []
+    for line in raw[-limit:]:
+        if not line.strip():
+            continue
+        try:
+            json.loads(line)
+            out.append("  ok  " + line[:300])
+        except json.JSONDecodeError:
+            out.append("  BAD " + repr(line[:300]))
+    return f"log file: {path} ({len(raw)} lines)\n" + "\n".join(out)
+
+
 def _wait_for(predicate, timeout: float) -> list[dict[str, object]]:
     """Poll until *predicate(records)* is non-empty; return the match."""
     deadline = time.monotonic() + timeout
@@ -258,6 +282,8 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
                 + _orb_summary()
                 + "\n"
                 + _primary_diag(primary)
+                + "\n"
+                + _raw_log_report()
             )
 
         # Still exactly one window after repeated IPC.
