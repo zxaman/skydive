@@ -67,6 +67,21 @@ def _events() -> list[dict[str, object]]:
     return records
 
 
+def _orb_summary(limit: int = 40) -> str:
+    """Last *limit* orb_* events, one per line, for failure messages.
+
+    The log is shared across runs, so the tail holds the failing run.
+    Diagnostics only: this never changes what the test asserts.
+    """
+    orb = [r for r in _events() if str(r.get("event", "")).startswith("orb_")]
+    skip = {"event", "timestamp", "level", "logger"}
+    lines = []
+    for r in orb[-limit:]:
+        fields = " ".join(f"{k}={v}" for k, v in r.items() if k not in skip)
+        lines.append(f"  {r.get('timestamp', '?')} {r.get('event')} {fields}")
+    return "orb events (tail):\n" + "\n".join(lines)
+
+
 def _wait_for(predicate, timeout: float) -> list[dict[str, object]]:
     """Poll until *predicate(records)* is non-empty; return the match."""
     deadline = time.monotonic() + timeout
@@ -161,12 +176,15 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
         # AC4+AC6 (part 1): secondary probe — GUI-free contract — and its
         # show_orb request is answered by raising the existing window.
         probe = _run_secondary([sys.executable, "-c", _SECONDARY_PROBE])
-        assert probe.returncode == 0, f"secondary probe rc: {probe.stderr[-800:]}"
+        assert probe.returncode == 0, (
+            f"secondary probe rc={probe.returncode} stderr={probe.stderr[-800:]}\n"
+            + _orb_summary()
+        )
         result_line = next(
             (ln for ln in probe.stdout.splitlines() if ln.startswith("RESULT ")), None
         )
         assert result_line is not None, f"probe output: {probe.stdout!r}"
-        assert "rc=0" in result_line, result_line
+        assert "rc=0" in result_line, f"{result_line}\n" + _orb_summary()
         assert "widget_app=False" in result_line, (
             f"secondary must not create a QApplication: {result_line}"
         )
@@ -188,11 +206,19 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
         assert ipc_first, "ipc orb_window_shown never logged for the probe"
 
         # AC5: a repeated show_orb request must not create another window.
-        second = _run_secondary(
-            [sys.executable, "-m", "pc_agent", "--orb"], timeout=START_TIMEOUT
-        )
+        try:
+            second = _run_secondary(
+                [sys.executable, "-m", "pc_agent", "--orb"], timeout=START_TIMEOUT
+            )
+        except subprocess.TimeoutExpired as exc:
+            err = AssertionError(
+                f"second secondary did not exit within {START_TIMEOUT}s "
+                f"(stderr={str(exc.stderr)[-800:]!r})\n" + _orb_summary()
+            )
+            raise err from exc
         assert second.returncode == 0, (
-            f"second secondary rc={second.returncode} err={second.stderr[-800:]}"
+            f"second secondary rc={second.returncode} err={second.stderr[-800:]}\n"
+            + _orb_summary()
         )
         ipc_second = _wait_for(
             lambda rs: [
