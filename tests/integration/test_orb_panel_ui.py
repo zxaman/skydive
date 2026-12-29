@@ -196,10 +196,14 @@ def test_controls_are_disabled_and_microphone_unavailable() -> None:
         assert resume.text() == "Resume"
         assert stop.text() == "Stop"
         assert settings.text() == "Settings"
-        # The caption states the disabled reason honestly.
+        # The caption states the disabled reason honestly (exact text, as shipped).
+        expected = (
+            "Pause, Resume and Stop need task execution, which is not built yet. "
+            "Mic is unavailable in this build."
+        )
         captions = [l.text() for l in panel.findChildren(QLabel)
                     if l.objectName() == "sectionCaption"]
-        assert any("Not implemented" in c for c in captions), captions
+        assert captions == [expected], captions
         print("DISABLED_OK")
     """
     _assert_ok(_run_offscreen(_script(body)), "DISABLED_OK")
