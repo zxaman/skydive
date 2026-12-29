@@ -11,7 +11,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import logging.handlers
+import os
 import sys
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import structlog
@@ -23,6 +26,65 @@ __all__ = ["setup_logging"]
 
 _HANDLER_MARKER = "_pc_agent_handler"
 _LOG_FILE_NAME = "pc-agent.log"
+
+
+_LOCK_TIMEOUT_S = 2.0
+
+
+@contextlib.contextmanager
+def _cross_process_lock(lock_path: str) -> Iterator[None]:
+    """Hold an exclusive lock on *lock_path* across processes (fail-open).
+
+    The primary and secondary pc-agent processes append to the same log file.
+    Without serialisation, concurrent appends on Windows can overwrite each
+    other, silently losing a record (observed as a missing orb event). If the
+    lock cannot be taken within ``_LOCK_TIMEOUT_S`` the write proceeds
+    unlocked: a record is never dropped while waiting for the lock.
+    """
+    fd: int | None
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        fd = None
+    locked = False
+    if fd is not None:
+        deadline = time.monotonic() + _LOCK_TIMEOUT_S
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+            except Exception:  # e.g. platform module unavailable: fail open
+                break
+    try:
+        yield
+    finally:
+        if fd is not None:
+            if locked:
+                with contextlib.suppress(Exception):
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 class _SafeFileHandler(logging.handlers.RotatingFileHandler):
@@ -38,7 +100,16 @@ class _SafeFileHandler(logging.handlers.RotatingFileHandler):
     """
 
     def emit(self, record: logging.LogRecord) -> None:
-        with contextlib.suppress(ValueError, OSError):
+        # Serialise with other pc-agent processes writing the same file, and
+        # append at the current end of file (another process may have written
+        # since this handle last wrote).
+        with (
+            contextlib.suppress(ValueError, OSError),
+            _cross_process_lock(self.baseFilename + ".lock"),
+        ):
+            if self.stream is not None:
+                with contextlib.suppress(ValueError, OSError):
+                    self.stream.seek(0, os.SEEK_END)
             super().emit(record)  # stream closed or file gone — drop the record
 
     def flush(self) -> None:
