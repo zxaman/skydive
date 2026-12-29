@@ -1,8 +1,9 @@
 # Phase 3 S0 — Architecture documentation set
 
-> **Status: DRAFT — awaiting approval.** Nothing in this directory is
-> approved, accepted, or implemented. ADR-008 carries `Status: Proposed`.
-> S1 implementation must not begin until this set is explicitly approved.
+> **Status: APPROVED (decision B2, 2026-12-29).** The S0 set is approved
+> by the project owner, with the numeric defaults in S0-09 §5 accepted as
+> initial, tunable values. ADR-008 is `Accepted`. Implementation status is
+> recorded in `PROJECT_STATUS.md`, not here.
 
 **Branch/context:** created from `main` at `00de095` (PR #14 merged) during
 Sprint 3.0 task S0 (documentation only). Provenance: three independent

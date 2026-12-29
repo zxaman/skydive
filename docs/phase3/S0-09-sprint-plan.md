@@ -1,6 +1,6 @@
 # S0-09 — Phase 3 sprint plan with dependencies
 
-**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008
+**Status: Approved (decision B2, 2026-12-29).** Numeric defaults in §5 item 1 accepted as initial, tunable values. · Phase 3 S0 · Specifies ADR-008
 execution sequence. **No sprint below has started; S1 must not begin until
 this S0 set is explicitly approved.**
 
