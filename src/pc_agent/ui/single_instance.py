@@ -141,6 +141,11 @@ def _windows_sid() -> str | None:
 
     Uses only the stdlib (ctypes) — no new dependencies. Guarded by
     ``sys.platform`` so non-Windows interpreters never touch ctypes windll.
+
+    Every foreign function declares ``argtypes``/``restype`` explicitly.
+    Without them ctypes assumes ``int`` for return values and arguments, so
+    the pointer-sized ``GetCurrentProcess()`` pseudo-handle (-1) is truncated
+    and ``OpenProcessToken`` fails; every machine then took the hash fallback.
     """
     if sys.platform != "win32":
         return None
@@ -150,8 +155,35 @@ def _windows_sid() -> str | None:
 
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        kernel32.GetCurrentProcess.argtypes = ()
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        advapi32.OpenProcessToken.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        )
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = (
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         token_query = 0x0008
-        token_user = 1
+        token_user = 1  # TokenUser
         token = wintypes.HANDLE()
         if not advapi32.OpenProcessToken(
             kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
@@ -159,10 +191,17 @@ def _windows_sid() -> str | None:
             return None
         try:
             size = wintypes.DWORD()
+            # Sizing call: fails with ERROR_INSUFFICIENT_BUFFER and sets size.
             advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+            if size.value == 0:
+                return None
             buffer = ctypes.create_string_buffer(size.value)
             if not advapi32.GetTokenInformation(
-                token, token_user, buffer, size.value, ctypes.byref(size)
+                token,
+                token_user,
+                ctypes.cast(buffer, ctypes.c_void_p),
+                size.value,
+                ctypes.byref(size),
             ):
                 return None
             # TOKEN_USER starts with SID_AND_ATTRIBUTES { PSID Sid; ... }.
@@ -171,14 +210,17 @@ def _windows_sid() -> str | None:
             ).value
             if not sid_ptr:
                 return None
-            string_sid = ctypes.c_wchar_p()
-            if not advapi32.ConvertSidToStringSidW(
-                ctypes.c_void_p(sid_ptr), ctypes.byref(string_sid)
-            ):
+            string_ptr = ctypes.c_void_p()
+            if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(string_ptr)):
                 return None
-            value = string_sid.value
-            kernel32.LocalFree(ctypes.cast(string_sid, ctypes.c_void_p))
-            return value
+            string_addr = string_ptr.value
+            if not string_addr:
+                return None
+            try:
+                return ctypes.wstring_at(string_addr)
+            finally:
+                # ConvertSidToStringSidW allocates with LocalAlloc.
+                kernel32.LocalFree(string_addr)
         finally:
             kernel32.CloseHandle(token)
     except Exception:

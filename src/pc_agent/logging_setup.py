@@ -17,6 +17,7 @@ from pathlib import Path
 import structlog
 
 from pc_agent.config import LoggingConfig, default_log_dir
+from pc_agent.redaction import redaction_processor
 
 __all__ = ["setup_logging"]
 
@@ -117,6 +118,9 @@ def setup_logging(config: LoggingConfig | None = None, *, log_dir: Path | None =
         structlog.stdlib.add_logger_name,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
+        # S0-06 §5.1: secret redaction must precede format_exc_info so that
+        # unscrubbed kwargs and exception text never render.
+        redaction_processor,
         structlog.processors.format_exc_info,
     ]
     if cfg.json_format:

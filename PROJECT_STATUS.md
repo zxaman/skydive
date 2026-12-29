@@ -8,7 +8,7 @@
 |---|---|---|---|---|
 | 1 | Foundation | **Phase 1 — Core foundation** | Python architecture, project structure, dependencies, configuration, logging, testing | ✅ **Completed — verified on Windows** |
 | 1 | Foundation | Phase 2 — Floating AI orb | PySide6 orb, transparency, always-on-top, tray, startup, hotkeys, pause/resume/stop | 🟡 **In progress — Sprint 2.1 (S0 + S1 + S2 + S3 + S4.1–S4.4 + S4.5.1 + S4.5.2 ✅ merged; S4.5.3 complete — PR #14 open, Windows verification pending)** |
-| 2 | AI intelligence | Phase 3 — LLM integration | Ollama, Nemotron/cloud adapters, model selection, multilingual understanding, tool calling | ⬜ Not started |
+| 2 | AI intelligence | Phase 3 — LLM integration | Cloud-first provider layer (ADR-008): OpenAI, Gemini, Groq, OpenRouter, custom OpenAI-compatible endpoints; free-only billing; capability routing; failover | 🟡 **In progress — S0 docs merged (PR #16); S1 provider foundation implemented, pending independent review (no Ollama / local models)** |
 | 2 | AI intelligence | Phase 4 — Agent brain | Intent recognition, planning, tool registry, context, orchestration, hybrid autonomy | ⬜ Not started |
 | 3 | Computer control | Phase 5 — Mouse & keyboard engine | Input control, natural speed, window management, Windows UIA | ⬜ Not started |
 | 3 | Computer control | Phase 6 — Visual intelligence | Screenshots, visual understanding, app detection, Paint, verification | ⬜ Not started |

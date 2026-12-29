@@ -33,7 +33,13 @@ impossible by construction.
 **reject userinfo** (`user:pass@host` — credentials-in-URL leak via logs);
 normalize host to punycode/IDN-ASCII before storage and display (homograph
 defense); sane port; path allowed (`/v1` gateways); query allowed but
-secret-shaped params (`key`, `token`, `api_key`) redacted in all logs.
+secret-shaped params redacted in all logs. The minimum set is `key`, `token`,
+`api_key`, plus `access_token`, `refresh_token`, `apikey`, `client_secret`,
+`password`, `authorization`, `auth`, `auth_token`, `id_token`, `secret`,
+`passwd`, `api-key`, matched case-insensitively. Token-counter names such as
+`max_tokens` and `input_tokens` are not secret and stay visible. One shared
+set (`pc_agent.redaction.SECRET_QUERY_KEYS`) drives both structured URL
+redaction and free-text redaction.
 Re-validated on every request (config can change between load and use).
 
 **R4 — HTTPS enforcement (two-flag ladder).**
@@ -47,11 +53,36 @@ Re-validated on every request (config can change between load and use).
 
 **R5 — Connect-time destination policy (DNS rebinding / SSRF-class).** At
 request time, resolve the configured hostname and classify every resolved IP
-via `ipaddress`: loopback, RFC1918, link-local (`169.254.0.0/16` incl.
-metadata `169.254.169.254`), IPv6 ULA/`::1`, IPv4-mapped forms, `0.0.0.0`,
+via `ipaddress`: loopback, RFC1918, link-local (`169.254.0.0/16`, except the
+cloud metadata destinations below), IPv6 ULA/`::1`, IPv4-mapped forms, `0.0.0.0`,
 multicast/reserved — **and non-canonical host encodings**
 (`2130706433`, `0x7f000001`, `0177.0.0.1` must be normalized before
 classification). Private/loopback refused unless `allow_private_network=True`.
+
+**Cloud metadata destinations are always denied.** The destinations listed here
+are denied regardless of `allow_private_network` and of any other flag, import,
+or resolution result: IPv4 `169.254.169.254` (AWS, GCP, Azure and OpenStack
+instance metadata), `169.254.170.2` (AWS ECS task metadata), `100.100.100.200`
+(Alibaba Cloud metadata), `192.0.0.192` (Oracle Cloud metadata) and
+`168.63.129.16` (Azure WireServer host agent); IPv6 `fd00:ec2::254` (AWS IPv6
+instance metadata); and the hostnames `metadata.google.internal` and
+`metadata.goog`. The rule applies to the canonical address and to every
+representation that embeds one of these IPv4 addresses: IPv4-mapped
+(`::ffff:a.b.c.d`), IPv4-translated (`::ffff:0:a.b.c.d`), IPv4-compatible
+(`::a.b.c.d`), NAT64 well-known (`64:ff9b::a.b.c.d`) and 6to4
+(`2002:AABB:CCDD::/48`). Hostnames are matched case-insensitively after one
+trailing dot is removed, and a listed hostname is refused before any DNS
+resolution is attempted. The check runs before the private-network exception and
+is applied identically in URL validation and in the connect-time policy. This
+rule does not widen the private-network exception: other link-local, RFC1918,
+loopback and ULA destinations still require `allow_private_network=True`.
+
+**Multicast, unspecified and reserved addresses are always denied** under every
+flag setting. Loopback is not in this class: `127.0.0.0/8` and `::1` remain
+private-class and require `allow_private_network=True`.
+
+**Host canonicalization.** The same canonicalization applies to static URL validation (config save, load and pre-flight), to destination classification, and to log redaction, so a host is classified the same way everywhere. (1) **Brackets are URL delimiters.** An IPv6 literal may appear in a URL authority as `[` address `]`. The URL parser removes the brackets, and the enclosed text must be a complete IPv6 address with no zone identifier. Valid examples are `https://[::1]/` and `https://[2606:2800:220:1::1]:443/`. Brackets that remain in the host text (unbalanced, doubled, or followed by other text, as in `https://[::1/` or `https://[::1]x/`) are malformed and rejected, and the error does not echo the input. (2) **Forbidden characters.** A host containing whitespace, control characters, or any of `/ \ @ ? # [ ] % < > " '` is rejected. This includes IPv6 zone identifiers (`https://[fe80::1%25eth0]/`) and percent-encoded hosts. (3) **One trailing dot.** Exactly one trailing dot (the fully-qualified root form) is removed before classification, so `localhost.` classifies as `localhost` and `127.0.0.1.` as `127.0.0.1`; a second trailing dot (`localhost..`) is rejected. (4) **Numeric IPv4 forms.** A numeric IPv4 host is accepted only in a full form that normalizes to one address: a single 32-bit integer (`2130706433`), a single 0x-hex value (`0x7f000001`), or four dotted parts in decimal, 0x-hex or legacy octal (`0177.0.0.1`). It is normalized to dotted-quad before classification. Any other numeric-looking host is rejected, including 1–3-part shorthand (`127.1`, `0x7f.1`, `10.1`, `192.168.1`), five or more parts, and octets above 255. A host is treated as numeric when its final DNS label is all digits or 0x-hex. (5) **IPv4 embedded in IPv6.** An IPv6 address is also classified by any IPv4 address it embeds, in these forms. **IPv4-mapped**, `::ffff:a.b.c.d`, has 80 zero bits, then `FFFF`, then the 32-bit IPv4 address (RFC 4291 §2.5.5.2). **IPv4-compatible**, `::a.b.c.d`, has 80 zero bits, then 16 zero bits, then the 32-bit IPv4 address; RFC 4291 §2.5.5.1 states that this format is now deprecated and that new or updated implementations are not required to support it, and it is recognized here only so that the embedded address can be classified. **IPv4-translated**, `::ffff:0:a.b.c.d` (prefix `::ffff:0:0:0/96`), is a historical transition format defined by RFC 2765 §2.1, which RFC 6145 has since obsoleted; it is recognized only so that the classifier can see the embedded address, and it is not a recommended mechanism. **NAT64 well-known**, `64:ff9b::a.b.c.d` (prefix `64:ff9b::/96`, RFC 6052 §2.1), places the IPv4 address in the last 32 bits, per RFC 6052 §2.2 (positions 96–127 from the most significant end, bits 0–31 from the least significant end). **6to4** (RFC 3056 §2) uses the prefix `2002:V4ADDR::/48`, in which the 32-bit IPv4 address occupies the second and third 16-bit groups after `2002`. Counted from the least significant end of the 128-bit address, the embedded IPv4 address occupies bits 80–111 (bits 16–47 when counted from the most significant end). Each embedded address is checked against the metadata and always-denied rules in R5. (6) **Unicode hosts** are converted to punycode (IDNA) before classification. Static validation (`validate_url`) and connect-time classification (`check_destination_policy`) apply the same always-denied and metadata checks. A resolver answer with an IPv6 zone identifier has the zone stripped before classification; this is a resolver-output path, separate from the URL-host rejection in item (2). *References: RFC 2765 §2.1; RFC 3056 §2; RFC 4291 §2.5.5.1–2.5.5.2; RFC 6052 §2.1–2.2; RFC 6145.*
+
 Resolution sets are evaluated **all-or-nothing**: if any returned address
 violates the policy, the **entire set is rejected for that attempt** —
 never filtered down to a passing subset (§3 pinning steps apply the same
@@ -331,6 +362,22 @@ Ordered, idempotent, tested:
 2. `shutdown()`: stop accepting new checkouts → wait (bounded grace) for
    in-flight requests → close all clients (`Client.close()` drains pools) →
    idempotent second call is a no-op.
+2a. **Grace bound (explicit policy limit).** `shutdown(grace_s)` requires a
+   finite value in `(0, 30.0]` seconds. The 30 s ceiling is an explicit
+   shutdown policy limit (`MAX_SHUTDOWN_GRACE_S`). It is independent of
+   `TransportLimits.concurrency_wait_s`, which governs checkout waits, not
+   shutdown. Values outside the range, including NaN, are rejected.
+2b. **Expiry.** When the grace period ends, `expire_grace()` moves the pool to
+   `closed` and abandons outstanding checkouts. It does not await them. A late
+   `checkin` is accepted without error and discards the client. After expiry
+   no new checkout is possible.
+2c. **S2 transport responsibility.** Before S2 can dispatch requests through
+   the pool, the transport must: (a) treat every request still in flight at
+   expiry as `outcome_unknown` and record it in the checkpoint; (b) never retry,
+   replay, or fail over such a request automatically (see S0-07 §3 and
+   ADR-009); (c) close or invalidate the underlying connection of each
+   abandoned checkout so that late responses cannot reach caller state; (d)
+   never surface a late response as a committed result.
 3. Process-exit safety net: pool close registered as a last-resort atexit
    hook; exceptions suppressed like the existing `_Safe*Handler` philosophy
    **[FACT: `logging_setup.py` "a logging backend must never crash the
@@ -375,8 +422,10 @@ destinations.**
 
 1. Malicious `base_url` 302-redirects to attacker host → blocked (R1; test
    asserts zero requests to the second origin).
-2. Imported config targets `169.254.169.254` or an intranet admin service →
-   R5 blocks without local flag; R6 strips flags on import.
+2. Imported config targets a cloud metadata destination → denied by R5 under
+   every flag setting, including `allow_private_network=True`. Imported config
+   targets an intranet admin service → R5 blocks without local flag; R6 strips
+   flags on import.
 3. DNS rebinding in the validation→connect→dial window (TOCTOU) →
    **unresolved until pinning ships**; custom endpoints are gated off until
    then (§3).
@@ -400,7 +449,7 @@ destinations.**
 
 **Unit:** URL validator matrix (userinfo, schemes, punycode, query
 redaction); IP classification matrix (loopback, RFC1918, link-local,
-metadata, ULA, v4-mapped, `0.0.0.0`, `2130706433`, `0x7f000001`,
+metadata (always denied under both flag settings, incl. embedded forms), ULA, v4-mapped, `0.0.0.0`, `2130706433`, `0x7f000001`,
 `0177.0.0.1`); flag matrix (each exception requires its own flag); import
 strips flags; redirect → error with zero second-origin calls (MockTransport
 call log); credential isolation property (two connections × 100 requests →

@@ -111,19 +111,43 @@ class _ServerWiring:
         if buffer is None:
             return
         buffer.extend(conn.readAll().data())
-        if b"\n" not in buffer:
-            if len(buffer) > _MAX_BUFFER:
+        self._dispatch_frames(conn, buffer, closing=False)
+
+    def _dispatch_frames(self, conn: QLocalSocket, buffer: bytearray, *, closing: bool) -> None:
+        """Handle every complete newline-terminated frame in *buffer*.
+
+        Round 12: a single read may carry several frames (e.g. two
+        show_orb requests written back-to-back). The old one-frame-per-
+        readyRead handling left the second frame stranded in the buffer
+        until another readyRead that might never come. A trailing partial
+        frame is never dispatched. When *closing* is True the peer has
+        already gone, so an oversize buffer is only discarded.
+        """
+        while True:
+            if b"\n" not in buffer:
+                if len(buffer) > _MAX_BUFFER:
+                    logger.warning("orb_message_invalid", reason="oversize")
+                    if not closing:
+                        self._drop(conn)
+                return
+            line, _, rest = bytes(buffer).partition(b"\n")
+            buffer[:] = rest
+            if len(line) > _MAX_BUFFER:
                 logger.warning("orb_message_invalid", reason="oversize")
-                self._drop(conn)
-            return
-        line, _, rest = bytes(buffer).partition(b"\n")
-        self._buffers[conn] = bytearray(rest)
-        if len(line) > _MAX_BUFFER:
-            logger.warning("orb_message_invalid", reason="oversize")
-            return
-        _handle_frame(line)
+                continue
+            _handle_frame(line)
 
     def _on_disconnected(self, conn: QLocalSocket) -> None:
+        # Round 12: the peer may close before its readyRead is dispatched
+        # (a secondary writes its show_orb and exits at once). Bytes
+        # already read into the buffer must still be served; dropping the
+        # buffer unprocessed silently lost the request while the sender
+        # had already reported success.
+        buffer = self._buffers.get(conn)
+        if buffer is not None:
+            with contextlib.suppress(Exception):
+                buffer.extend(conn.readAll().data())
+            self._dispatch_frames(conn, buffer, closing=True)
         self._buffers.pop(conn, None)
         with contextlib.suppress(RuntimeError):
             conn.deleteLater()
