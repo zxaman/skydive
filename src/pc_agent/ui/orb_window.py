@@ -310,7 +310,19 @@ class OrbWindow(QWidget):
             # owned tool window — one PC Agent taskbar entry, no
             # separate Alt+Tab application on Windows.
             self._panel = OrbPanel(self)
+            self._panel.settings_requested.connect(self._open_settings)
         self._panel.open_relative_to(self.frameGeometry())
+
+    def _open_settings(self) -> None:
+        # Lazy import keeps the dialog and its Qt widgets off the startup path.
+        from pc_agent.ui.settings_controller import SettingsController
+        from pc_agent.ui.settings_dialog import SettingsDialog
+
+        controller = SettingsController.for_environment()
+        dialog = SettingsDialog(controller, parent=self._panel)
+        # Deleted on close so no key text lingers in a hidden widget.
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.exec()
 
     def _close_panel(self, reason: str) -> None:
         """Idempotent dismissal — safe when no panel was ever opened."""

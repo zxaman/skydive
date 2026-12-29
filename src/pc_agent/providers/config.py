@@ -138,6 +138,18 @@ class FailoverConfig(BaseModel):
     backoff_base_s: float = 0.5
 
 
+class ActiveSelection(BaseModel):
+    """The connection and model the user chose in Settings (MVP M2).
+
+    Additive and optional. Stores identifiers only, never a credential.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    connection_id: str = Field(pattern=SLUG_PATTERN)
+    model_id: str = Field(min_length=1)
+
+
 class ProvidersConfig(BaseModel):
     """Root of the additive ``AppConfig.providers`` section (S0-01 §2)."""
 
@@ -147,6 +159,24 @@ class ProvidersConfig(BaseModel):
     selection: SelectionConfig = Field(default_factory=SelectionConfig)
     failover: FailoverConfig = Field(default_factory=FailoverConfig)
     items: list[ConnectionConfig] = Field(default_factory=list)
+    active: ActiveSelection | None = None
+
+    @model_validator(mode="after")
+    def _active_points_at_enabled_model(self) -> ProvidersConfig:
+        """The active selection must name an enabled model on an enabled connection."""
+        if self.active is None:
+            return self
+        conn = next((c for c in self.items if c.id == self.active.connection_id), None)
+        if conn is None:
+            raise ValueError(f"active connection {self.active.connection_id!r} is not configured")
+        if not conn.enabled:
+            raise ValueError(f"active connection {conn.id!r} is disabled")
+        model = next((m for m in conn.models if m.model_id == self.active.model_id), None)
+        if model is None or not model.enabled:
+            raise ValueError(
+                f"active model {self.active.model_id!r} is not an enabled model of {conn.id!r}"
+            )
+        return self
 
     @model_validator(mode="after")
     def _unique_ids_and_models(self) -> ProvidersConfig:

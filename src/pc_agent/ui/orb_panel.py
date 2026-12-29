@@ -41,7 +41,7 @@ Separation of concerns:
 from __future__ import annotations
 
 import structlog
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -165,14 +165,19 @@ def _section_title(text: str) -> QLabel:
 class OrbPanel(QWidget):
     """Compact frameless contextual control centre (S4.5.3 foundation).
 
+    ``settings_requested`` fires when the user clicks Settings. The owner
+    (the orb window) opens the Settings dialog; the panel itself stays passive.
+
     Dark, polished body drawn in ``paintEvent`` (rounded corners,
     subtle border) with an indigo identity accent connecting it to the
     orb. Sections: header (identity, status, close), Current Activity
     (idle text + reserved progress), Main Controls (disabled Pause /
-    Resume / Microphone / Stop), Preferences (disabled Settings).
+    Resume / Microphone / Stop), Preferences (Settings opens the provider dialog).
     ``Escape`` and the close control dismiss it; the owner (the orb)
     toggles it and closes it on drag or shutdown.
     """
+
+    settings_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         # Passing the orb window as parent makes this an *owned* window
@@ -273,7 +278,9 @@ class OrbPanel(QWidget):
         preferences_title = _section_title("Preferences")
         self._settings = QPushButton("Settings")
         self._settings.setObjectName("btnSettings")
-        self._settings.setEnabled(False)
+        # MVP M2: Settings opens the provider dialog (owner handles the signal).
+        self._settings.setEnabled(True)
+        self._settings.clicked.connect(self.settings_requested)
         self._settings.setFixedHeight(24)
 
         layout = QVBoxLayout(self)
