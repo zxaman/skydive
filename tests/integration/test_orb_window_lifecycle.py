@@ -237,7 +237,9 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
                 if r.get("event") == "orb_window_shown" and r.get("source") == "ipc"
             ]
             time.sleep(0.1)
-        assert len(ipc_second) >= 2, f"both show requests must be served: {ipc_second}"
+        assert len(ipc_second) >= 2, (
+        f"both show requests must be served: {ipc_second}\n" + _orb_summary()
+    )
 
         # Still exactly one window after repeated IPC.
         all_created = [
