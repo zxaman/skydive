@@ -109,6 +109,18 @@ def validate_api_key(spec: ProviderSpec, raw: str) -> str:
     if len(cleaned) > _MAX_KEY_CHARS:
         raise KeyFormatError("The API key is too long.")
     if spec.kind == "openai":
+        # Anthropic (sk-ant-…) and OpenRouter (sk-or-v1-…) keys also start with
+        # "sk-". Name the other provider so the user can add it correctly.
+        if cleaned.startswith("sk-ant-"):
+            raise KeyFormatError(
+                "This looks like an Anthropic key, not an OpenAI key. "
+                "Add it as an Anthropic connection when that provider is available."
+            )
+        if cleaned.startswith("sk-or-"):
+            raise KeyFormatError(
+                "This looks like an OpenRouter key, not an OpenAI key. "
+                "Add it as an OpenRouter connection when that provider is available."
+            )
         if not cleaned.startswith("sk-"):
             raise KeyFormatError(
                 "OpenAI API keys start with 'sk-'. Copy the key from the OpenAI platform page."

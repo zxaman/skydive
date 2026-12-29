@@ -33,6 +33,23 @@ def test_openai_key_rule_requires_the_documented_prefix() -> None:
         validate_api_key(spec, "AIza" + "a" * 35)  # a Google-style key is not an OpenAI key
 
 
+@pytest.mark.parametrize(
+    ("key", "other"),
+    [
+        ("sk-ant-api03-" + "a" * 40, "Anthropic"),
+        ("sk-or-v1-" + "0" * 64, "OpenRouter"),
+    ],
+)
+def test_openai_rule_rejects_other_providers_sk_prefixes(key: str, other: str) -> None:
+    # Regression: both prefixes start with "sk-" and previously passed the
+    # OpenAI check. The rejection names the provider and never echoes the key.
+    spec = get_spec("openai")
+    assert spec is not None
+    with pytest.raises(KeyFormatError, match=other) as info:
+        validate_api_key(spec, key)
+    assert key not in str(info.value)
+
+
 def test_key_rules_are_provider_specific_not_shared() -> None:
     # The shared checks apply to every provider; the sk- prefix is OpenAI-only.
     generic = get_spec("groq")
