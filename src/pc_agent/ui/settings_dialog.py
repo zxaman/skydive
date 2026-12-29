@@ -1,37 +1,50 @@
-"""Provider Settings dialog (MVP M2). Runs in the same process as the orb and panel.
+"""Provider Settings dialog (MVP M2, multi-provider). Same process as orb and panel.
 
-Communication: the dialog calls :class:`SettingsController` directly
-(in-process; no IPC). The connection test runs on a ``QThread`` so the UI
-never blocks on the network. The worker emits one signal with a fixed-text
-result.
+- Left: the provider catalogue. Each entry shows its real state: not added,
+  primary, secondary, or "not available yet" (no adapter in this build).
+- Right: details for the selected provider. The API key is never shown. After
+  a save, the field shows only "API key saved". Replace, Remove, Test, model
+  choice, and Set as primary are available once a provider is added.
 
-Key handling: the key field is a password field. It is cleared after every
-save attempt, success or failure, and the key is never shown, logged, or
-placed in a label.
+The connection test runs on a QThread, so the UI never waits on the network.
+Its result is reported in fixed text, including the HTTP status code.
+The dialog cannot be closed while a test is running, so the thread is never
+destroyed mid-run.
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from pc_agent.providers.setup import (
-    DEFAULT_OPENAI_CONNECTION_ID,
-    ConnectionTestResult,
-    SetupError,
+from pc_agent.providers.catalog import ProviderSpec
+from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
+from pc_agent.providers.setup import ConnectionTestResult, SetupError
+from pc_agent.ui.activity_state import (
+    ActivityStatus,
+    connecting,
+    connection_failed,
+    idle,
+    ready_or_idle,
 )
 from pc_agent.ui.settings_controller import SettingsController
 
 __all__ = ["SettingsDialog"]
+
+_CUSTOM_MODEL_LABEL = "Custom model..."
+_PLACEHOLDER = "Test connection to load models"
 
 
 class _ConnectionTestWorker(QThread):
@@ -46,11 +59,8 @@ class _ConnectionTestWorker(QThread):
 
     def run(self) -> None:
         try:
-            result: ConnectionTestResult | None = self._controller.test_connection(
-                self._connection_id
-            )
-        except Exception as exc:  # reported as fixed text; detail dropped
-            # The exception text may contain provider or path detail, so only its type is kept.
+            result = self._controller.test_connection(self._connection_id)
+        except Exception as exc:  # reported as fixed text; the detail is dropped
             result = ConnectionTestResult(
                 status="provider_error",
                 message=f"Connection test failed ({type(exc).__name__}).",
@@ -59,128 +69,473 @@ class _ConnectionTestWorker(QThread):
 
 
 class SettingsDialog(QDialog):
-    """Provider, API key, model selection, and connection test."""
+    """Add, configure, test, and choose providers."""
 
-    def __init__(
-        self,
-        controller: SettingsController,
-        parent: QWidget | None = None,
-        connection_id: str = DEFAULT_OPENAI_CONNECTION_ID,
-    ) -> None:
+    #: Emitted with an :class:`ActivityStatus` so the panel can show progress.
+    provider_status_changed = Signal(object)
+
+    def __init__(self, controller: SettingsController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._controller = controller
-        self._connection_id = connection_id
         self._worker: _ConnectionTestWorker | None = None
-        self.setWindowTitle("PC Agent — Provider settings")
+        self._testing_id: str | None = None
+        self._busy = False
+        self._selected_kind: str | None = None
+        self._test_result: ConnectionTestResult | None = None
+        self._key_mode = False  # True while the key field is shown (add or replace)
+        self.setWindowTitle("PC Agent: provider settings")
         self.setObjectName("providerSettings")
+        self.setMinimumSize(560, 460)
 
-        self._provider = QLabel("OpenAI (cloud, your own API key)")
-        self._provider.setObjectName("providerName")
+        # -- left: catalogue ------------------------------------------------
+        self._list = QListWidget()
+        self._list.setObjectName("providerList")
+        self._list.setMinimumWidth(190)
+        self._list.currentItemChanged.connect(self._on_selection_changed)
+        self._add = QPushButton("Add Provider")
+        self._add.setObjectName("btnAddProvider")
+        self._add.clicked.connect(self._on_add_provider)
+        left = QVBoxLayout()
+        left.addWidget(QLabel("Providers"))
+        left.addWidget(self._list, 1)
+        left.addWidget(self._add)
 
-        self._key = QLineEdit()
-        self._key.setObjectName("apiKeyInput")
-        self._key.setEchoMode(QLineEdit.EchoMode.Password)
-        self._key.setPlaceholderText("Paste API key")
-        self._key.setMaxLength(512)
+        # -- right: details -------------------------------------------------
+        self._name = QLabel("")
+        self._name.setObjectName("providerName")
+        self._role = QLabel("")
+        self._role.setObjectName("providerRole")
+        self._notice = QLabel("")
+        self._notice.setObjectName("providerNotice")
+        self._notice.setWordWrap(True)
 
-        self._save_key = QPushButton("Save key")
-        self._save_key.setObjectName("btnSaveKey")
         self._key_status = QLabel("")
         self._key_status.setObjectName("keyStatus")
+        self._key_status.setWordWrap(True)
+        self._key_input = QLineEdit()
+        self._key_input.setObjectName("apiKeyInput")
+        self._key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self._key_input.setPlaceholderText("Paste API key (hidden after saving)")
+        self._key_input.setMaxLength(512)
+        self._key_save = QPushButton("Save key")
+        self._key_save.setObjectName("btnSaveKey")
+        self._key_save.clicked.connect(self._on_save_key)
+        self._key_replace = QPushButton("Replace API key")
+        self._key_replace.setObjectName("btnReplaceKey")
+        self._key_replace.clicked.connect(self._on_replace_key)
+        key_row = QHBoxLayout()
+        key_row.addWidget(self._key_input, 1)
+        key_row.addWidget(self._key_save)
 
         self._test = QPushButton("Test connection")
         self._test.setObjectName("btnTestConnection")
-        self._test_status = QLabel("Not tested yet.")
+        self._test.clicked.connect(self._on_test)
+        self._test_status = QLabel("Not tested in this session.")
         self._test_status.setObjectName("testStatus")
         self._test_status.setWordWrap(True)
 
         self._model = QComboBox()
         self._model.setObjectName("modelSelect")
-        self._model.setEditable(True)
-        self._use_model = QPushButton("Use this model")
-        self._use_model.setObjectName("btnUseModel")
+        self._model.currentIndexChanged.connect(self._on_model_choice_changed)
+        self._custom = QLineEdit()
+        self._custom.setObjectName("customModelInput")
+        self._custom.setPlaceholderText("Model ID, for example gpt-4o-mini")
+        self._custom.setVisible(False)
+        self._save_model = QPushButton("Save model")
+        self._save_model.setObjectName("btnSaveModel")
+        self._save_model.clicked.connect(self._on_save_model)
+
+        self._make_primary = QPushButton("Set as primary")
+        self._make_primary.setObjectName("btnSetPrimary")
+        self._make_primary.clicked.connect(self._on_set_primary)
+        self._remove = QPushButton("Remove provider")
+        self._remove.setObjectName("btnRemoveProvider")
+        self._remove.clicked.connect(self._on_remove)
+
+        self._message = QLabel("")
+        self._message.setObjectName("settingsMessage")
+        self._message.setWordWrap(True)
 
         self._close = QPushButton("Close")
         self._close.setObjectName("btnCloseSettings")
-
-        self._save_key.clicked.connect(self._on_save_key)
-        self._test.clicked.connect(self._on_test)
-        self._use_model.clicked.connect(self._on_use_model)
         self._close.clicked.connect(self.accept)
 
-        key_row = QHBoxLayout()
-        key_row.addWidget(self._key, 1)
-        key_row.addWidget(self._save_key)
-        model_row = QHBoxLayout()
-        model_row.addWidget(self._model, 1)
-        model_row.addWidget(self._use_model)
+        right = QVBoxLayout()
+        right.addWidget(self._name)
+        right.addWidget(self._role)
+        right.addWidget(self._notice)
+        right.addWidget(QLabel("API key"))
+        right.addWidget(self._key_status)
+        right.addLayout(key_row)
+        right.addWidget(self._key_replace)
+        right.addWidget(QLabel("Connection"))
+        right.addWidget(self._test)
+        right.addWidget(self._test_status)
+        right.addWidget(QLabel("Model"))
+        right.addWidget(self._model)
+        right.addWidget(self._custom)
+        right.addWidget(self._save_model)
+        right.addWidget(self._make_primary)
+        right.addWidget(self._remove)
+        right.addStretch(1)
+        right.addWidget(self._message)
 
-        layout = QVBoxLayout(self)
-        layout.addWidget(self._provider)
-        layout.addWidget(QLabel("API key"))
-        layout.addLayout(key_row)
-        layout.addWidget(self._key_status)
-        layout.addWidget(QLabel("Model"))
-        layout.addLayout(model_row)
-        layout.addWidget(self._test)
-        layout.addWidget(self._test_status)
-        layout.addWidget(self._close)
+        body = QHBoxLayout()
+        body.addLayout(left)
+        body.addLayout(right, 1)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        footer.addWidget(self._close)
 
-        self._refresh_key_status()
+        root = QVBoxLayout(self)
+        root.addLayout(body, 1)
+        root.addLayout(footer)
 
-    # -- state helpers ------------------------------------------------------
+        self._refresh_list()
+        self._refresh_details()
 
-    def _refresh_key_status(self) -> None:
-        providers = self._controller.load_providers()
-        conn = next((c for c in providers.items if c.id == self._connection_id), None)
-        if conn is None or conn.credential_ref is None:
-            self._key_status.setText("No API key stored.")
-        else:
-            self._key_status.setText("An API key is stored in Windows Credential Manager.")
+    # -- helpers -------------------------------------------------------------
+
+    def _current_config(self) -> ProvidersConfig:
+        return self._controller.load()
+
+    def _config_readable(self) -> bool:
+        """False when the configuration cannot be loaded. The dialog then goes read-only.
+
+        Editing from an empty view could overwrite the user's real providers,
+        so every control stays disabled until the file is fixed.
+        """
+        try:
+            self._current_config()
+        except SetupError as exc:
+            self._list.setEnabled(False)
+            self._add.setEnabled(False)
+            self._set_configured_controls(visible=False)
+            self._name.setText("Provider settings are unavailable")
+            self._role.setText("")
+            self._notice.setText("")
+            self._show_message(str(exc))
+            return False
+        self._list.setEnabled(not self._busy)
+        return True
+
+    def _connection(self) -> ConnectionConfig | None:
+        if self._selected_kind is None:
+            return None
+        spec = self._spec(self._selected_kind)
+        return self._controller.connection_for(spec.default_connection_id)
+
+    @staticmethod
+    def _spec(kind: str) -> ProviderSpec:
+        return next(s for s in SettingsController.catalog() if s.kind == kind)
+
+    def _show_message(self, text: str) -> None:
+        self._message.setText(text)
 
     def _set_busy(self, busy: bool) -> None:
-        self._test.setEnabled(not busy)
-        self._save_key.setEnabled(not busy)
-        self._use_model.setEnabled(not busy)
+        self._busy = busy
+        for widget in (
+            self._test,
+            self._key_save,
+            self._key_replace,
+            self._save_model,
+            self._make_primary,
+            self._remove,
+            self._add,
+        ):
+            widget.setEnabled(not busy)
+        self._list.setEnabled(not busy)
 
-    # -- handlers (also called directly by tests) ---------------------------
+    def _emit(self, status: ActivityStatus) -> None:
+        self.provider_status_changed.emit(status)
+
+    # -- list ----------------------------------------------------------------
+
+    def _refresh_list(self) -> None:
+        if not self._config_readable():
+            return
+        config = self._current_config()
+        primary_kinds = {c.kind for c in config.items if c.role == "primary" and c.enabled}
+        configured = {c.kind: c for c in config.items}
+        keep = self._selected_kind
+        self._list.blockSignals(True)
+        self._list.clear()
+        for spec in SettingsController.catalog():
+            if not spec.adapter_available:
+                status = "not available yet"
+            elif spec.kind in primary_kinds:
+                status = "primary"
+            elif spec.kind in configured:
+                status = "secondary"
+            else:
+                status = "not added"
+            item = QListWidgetItem(f"{spec.display_name}: {status}")
+            item.setData(Qt.ItemDataRole.UserRole, spec.kind)
+            self._list.addItem(item)
+            if spec.kind == keep:
+                self._list.setCurrentItem(item)
+        if keep is None and self._list.count():
+            self._list.setCurrentRow(0)
+            self._selected_kind = self._list.item(0).data(Qt.ItemDataRole.UserRole)
+        self._list.blockSignals(False)
+
+    def _on_selection_changed(self, current: QListWidgetItem | None, _previous: object) -> None:
+        if current is None:
+            return
+        self._selected_kind = current.data(Qt.ItemDataRole.UserRole)
+        self._test_result = None
+        self._key_mode = False
+        self._refresh_details()
+
+    # -- details -------------------------------------------------------------
+
+    def _refresh_details(self) -> None:
+        if self._selected_kind is None or not self._config_readable():
+            return
+        spec = self._spec(self._selected_kind)
+        conn = self._connection()
+        self._name.setText(spec.display_name)
+        self._message.setText("")
+
+        if not spec.adapter_available:
+            self._role.setText("Status: not available yet")
+            self._notice.setText(spec.unavailable_reason)
+            self._set_configured_controls(visible=False)
+            self._add.setEnabled(False)
+            return
+
+        self._notice.setText("")
+        if conn is None:
+            self._role.setText("Status: not added")
+            self._add.setEnabled(True)
+            self._set_configured_controls(visible=False)
+            return
+
+        self._add.setEnabled(False)
+        self._role.setText(f"Role: {conn.role}" + ("" if conn.enabled else " (disabled)"))
+        has_key = conn.credential_ref is not None
+        self._key_status.setText(
+            "API key saved in Windows Credential Manager. The key is hidden."
+            if has_key
+            else "No API key saved. Paste the key below and press Save key."
+        )
+        self._set_configured_controls(visible=True)
+        # Key widgets are set after the generic show, so they win.
+        self._key_input.setVisible(not has_key or self._key_mode)
+        self._key_save.setVisible(not has_key or self._key_mode)
+        self._key_replace.setVisible(has_key and not self._key_mode)
+        self._test.setEnabled(has_key)
+        self._make_primary.setEnabled(conn.role != "primary" and conn.enabled)
+        self._fill_model_choices(conn)
+        if self._test_result is not None:
+            self._test_status.setText(self._test_result.message)
+        elif conn.selected_model:
+            self._test_status.setText(f"Saved model: {conn.selected_model}.")
+        else:
+            self._test_status.setText("Not tested in this session.")
+
+    def _set_configured_controls(self, *, visible: bool) -> None:
+        for widget in (
+            self._key_status,
+            self._key_input,
+            self._key_save,
+            self._key_replace,
+            self._test,
+            self._test_status,
+            self._model,
+            self._custom,
+            self._save_model,
+            self._make_primary,
+            self._remove,
+        ):
+            widget.setVisible(visible)
+        if not visible:
+            self._custom.setVisible(False)
+
+    def _fill_model_choices(self, conn: ConnectionConfig) -> None:
+        models = [m.model_id for m in conn.models]
+        if conn.selected_model and conn.selected_model not in models:
+            models.append(conn.selected_model)
+        self._model.blockSignals(True)
+        self._model.clear()
+        if not models:
+            self._model.addItem(_PLACEHOLDER)
+            self._model.setEnabled(False)
+        else:
+            self._model.setEnabled(True)
+            for model_id in models:
+                self._model.addItem(model_id)
+            self._model.addItem(_CUSTOM_MODEL_LABEL)
+            if conn.selected_model:
+                self._model.setCurrentText(conn.selected_model)
+        self._model.blockSignals(False)
+        self._custom.setVisible(False)
+        self._custom.clear()
+
+    def _populate_models_from_test(self, models: tuple[str, ...], conn: ConnectionConfig) -> None:
+        choices = sorted(set(models) | ({conn.selected_model} if conn.selected_model else set()))
+        self._model.blockSignals(True)
+        self._model.clear()
+        if not choices:
+            self._model.addItem(_PLACEHOLDER)
+            self._model.setEnabled(False)
+        else:
+            self._model.setEnabled(True)
+            for model_id in choices:
+                self._model.addItem(model_id)
+            self._model.addItem(_CUSTOM_MODEL_LABEL)
+            if conn.selected_model:
+                self._model.setCurrentText(conn.selected_model)
+        self._model.blockSignals(False)
+
+    def _on_model_choice_changed(self, _index: int) -> None:
+        self._custom.setVisible(self._model.currentText() == _CUSTOM_MODEL_LABEL)
+
+    # -- handlers ------------------------------------------------------------
+
+    def _on_add_provider(self) -> None:
+        if self._selected_kind is None:
+            return
+        try:
+            self._controller.add_provider(self._selected_kind)
+        except SetupError as exc:
+            self._show_message(str(exc))
+            return
+        self._key_mode = True
+        self._refresh_list()
+        self._refresh_details()
+        self._show_message("Provider added. Paste its API key to continue.")
+
+    def _on_replace_key(self) -> None:
+        self._key_mode = True
+        self._key_input.setVisible(True)
+        self._key_save.setVisible(True)
+        self._key_replace.setVisible(False)
+        self._key_status.setText("Paste the new API key. The old key is replaced.")
 
     def _on_save_key(self) -> None:
-        secret = self._key.text()
-        # Clear the widget first: the secret must not stay on screen whatever happens next.
-        self._key.clear()
-        try:
-            self._controller.save_api_key(self._connection_id, secret)
-        except SetupError as exc:
-            self._key_status.setText(str(exc))
+        conn = self._connection()
+        if conn is None:
             return
-        self._refresh_key_status()
+        secret = self._key_input.text()
+        # Clear the field first. The key must not stay on screen after the save attempt.
+        self._key_input.clear()
+        try:
+            if conn.credential_ref is None:
+                self._controller.save_api_key(conn.id, secret)
+            else:
+                self._controller.replace_api_key(conn.id, secret)
+        except SetupError as exc:
+            self._show_message(str(exc))
+            self._key_status.setText("The key was not saved. Paste it again.")
+            return
+        self._key_mode = False
+        self._test_result = None
+        self._show_message("API key saved. Next, test the connection.")
+        self._refresh_details()
 
     def _on_test(self) -> None:
+        conn = self._connection()
+        if conn is None or conn.credential_ref is None:
+            return
         self._set_busy(True)
-        self._test_status.setText("Testing connection…")
-        self._worker = _ConnectionTestWorker(self._controller, self._connection_id)
+        self._testing_id = conn.id
+        self._test_status.setText("Testing connection...")
+        self._emit(connecting(conn.label or conn.kind))
+        self._worker = _ConnectionTestWorker(self._controller, conn.id)
         self._worker.finished_with.connect(self._on_test_finished)
         self._worker.start()
 
     def _on_test_finished(self, result: object) -> None:
         self._set_busy(False)
-        if not isinstance(result, ConnectionTestResult):
-            self._test_status.setText("Connection test failed.")
+        tested_id, self._testing_id = self._testing_id, None
+        conn = self._controller.connection_for(tested_id) if tested_id else None
+        if not isinstance(result, ConnectionTestResult) or conn is None:
+            self._emit(
+                connection_failed(ConnectionTestResult("provider_error", "Connection test failed."))
+            )
+            if conn is not None and conn.kind == self._selected_kind:
+                self._test_status.setText("Connection test failed.")
             return
-        self._test_status.setText(result.message)
-        if result.models:
-            self._model.clear()
-            self._model.addItems(sorted(result.models))
+        label = conn.label or conn.kind
+        if result.ok:
+            self._emit(ready_or_idle(label, conn.selected_model, result))
+        else:
+            self._emit(connection_failed(result))
+        # Apply the result only to the provider that was tested.
+        if conn.kind == self._selected_kind:
+            self._test_result = result
+            self._test_status.setText(result.message)
+            if result.ok:
+                self._populate_models_from_test(result.models, conn)
+        self._refresh_list()
 
-    def _on_use_model(self) -> None:
-        model_id = self._model.currentText().strip()
-        if not model_id:
-            self._test_status.setText("Choose a model first.")
+    def _on_save_model(self) -> None:
+        conn = self._connection()
+        if conn is None:
+            return
+        choice = self._model.currentText()
+        model_id = self._custom.text() if choice == _CUSTOM_MODEL_LABEL else choice
+        try:
+            self._controller.choose_model(conn.id, model_id.strip())
+        except SetupError as exc:
+            self._show_message(str(exc))
+            return
+        self._show_message(f"Model saved: {model_id.strip()}.")
+        self._refresh_details()
+
+    def _on_set_primary(self) -> None:
+        conn = self._connection()
+        if conn is None:
             return
         try:
-            self._controller.choose_model(self._connection_id, model_id)
+            self._controller.set_primary(conn.id)
         except SetupError as exc:
-            self._test_status.setText(str(exc))
+            self._show_message(str(exc))
             return
-        self._test_status.setText(f"Model set to {model_id}.")
+        self._show_message(f"{conn.label or conn.kind} is now the primary provider.")
+        self._refresh_list()
+        self._refresh_details()
+
+    def _on_remove(self) -> None:
+        conn = self._connection()
+        if conn is None:
+            return
+        label = conn.label or conn.kind
+        answer = QMessageBox.question(
+            self,
+            "Remove provider",
+            f"Remove {label}? Its API key will be deleted from Windows Credential Manager.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._controller.remove_provider(conn.id)
+        except SetupError as exc:
+            self._show_message(str(exc))
+            return
+        self._test_result = None
+        self._key_mode = False
+        self._refresh_list()
+        self._refresh_details()
+        self._show_message(f"{label} was removed.")
+        self._emit(idle())
+
+    # -- closing -------------------------------------------------------------
+
+    def _test_running(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def accept(self) -> None:
+        if self._test_running():
+            self._show_message("Please wait for the connection test to finish.")
+            return
+        super().accept()
+
+    def reject(self) -> None:
+        if self._test_running():
+            self._show_message("Please wait for the connection test to finish.")
+            return
+        super().reject()

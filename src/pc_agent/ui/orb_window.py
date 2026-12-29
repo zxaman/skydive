@@ -320,6 +320,9 @@ class OrbWindow(QWidget):
 
         controller = SettingsController.for_environment()
         dialog = SettingsDialog(controller, parent=self._panel)
+        # Provider checks update the panel's activity line (Connecting / Ready / Failed).
+        if self._panel is not None:
+            dialog.provider_status_changed.connect(self._panel.set_activity)
         # Deleted on close so no key text lingers in a hidden widget.
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.exec()

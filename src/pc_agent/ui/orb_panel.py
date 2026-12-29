@@ -50,21 +50,25 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from pc_agent.ui.activity_state import ActivityStatus, idle
 from pc_agent.ui.orb_window import _screen_at
 from pc_agent.ui.positioning import ScreenMetrics, screens_from_qgui
 
-__all__ = ["PANEL_GAP", "PANEL_SIZE", "OrbPanel", "place_panel"]
+__all__ = ["PANEL_GAP", "PANEL_MIN_SIZE", "PANEL_SIZE", "OrbPanel", "place_panel"]
 
 logger = structlog.get_logger(__name__)
 
 #: Compact control-centre footprint (logical pixels). Sized for the
 #: S4.5.3 sections at readable Windows scaling without covering a
 #: large portion of the desktop — a panel, not a dashboard.
-PANEL_SIZE = (240, 240)
+PANEL_SIZE = (320, 400)
+#: Smallest size the user can resize the panel to. Every control stays readable at this size.
+PANEL_MIN_SIZE = (300, 380)
 
 #: Gap between the orb edge and the panel edge (logical pixels).
 PANEL_GAP = 8
@@ -162,6 +166,12 @@ def _section_title(text: str) -> QLabel:
     return label
 
 
+def _fit_button(button: QPushButton) -> None:
+    """Let a button grow with its column and keep a height floor for its text."""
+    button.setMinimumHeight(26)
+    button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+
 class OrbPanel(QWidget):
     """Compact frameless contextual control centre (S4.5.3 foundation).
 
@@ -191,7 +201,9 @@ class OrbPanel(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(*PANEL_SIZE)
+        # Resizable (MVP F): the layout grows with the window, never below the minimum.
+        self.setMinimumSize(*PANEL_MIN_SIZE)
+        self.resize(*PANEL_SIZE)
         self.setObjectName("orbPanel")
         self.setStyleSheet(_PANEL_STYLESHEET)
         # Focusable so the window receives key events (Escape) after
@@ -232,6 +244,7 @@ class OrbPanel(QWidget):
         activity_title = _section_title("Current Activity")
         self._activity = QLabel("No task running.")
         self._activity.setObjectName("activityText")
+        self._activity.setWordWrap(True)
         # Reserved area for future progress information: an empty,
         # disabled bar (value 0) — it displays nothing now and cannot
         # fabricate progress (S4.5.3: no fake execution states).
@@ -245,7 +258,10 @@ class OrbPanel(QWidget):
 
         # --- Main controls: present, visibly disabled, no handlers ----
         controls_title = _section_title("Main Controls")
-        controls_caption = QLabel("Not implemented in this build — controls are disabled.")
+        controls_caption = QLabel(
+            "Pause, Resume and Stop need task execution, which is not built yet. "
+            "Mic is unavailable in this build."
+        )
         controls_caption.setObjectName("sectionCaption")
         controls_caption.setWordWrap(True)
 
@@ -258,14 +274,17 @@ class OrbPanel(QWidget):
         self._resume.setObjectName("btnResume")
         # Explicitly unavailable (voice is a different missing system
         # than execution) — the label carries the state honestly.
-        self._microphone = QPushButton("Mic (unavailable)")
+        self._microphone = QPushButton("Mic")
+        self._microphone.setToolTip("Voice input is not available in this build")
         self._microphone.setObjectName("btnMicrophone")
         self._stop = QPushButton("Stop")
         self._stop.setObjectName("btnStop")
         for button in (self._pause, self._resume, self._microphone, self._stop):
             button.setEnabled(False)
-            button.setFixedHeight(24)
+            _fit_button(button)
 
+        # Two equal columns that share the width; each button may grow but has a
+        # height floor, so resizing never clips or overlaps a label.
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(6)
@@ -273,6 +292,8 @@ class OrbPanel(QWidget):
         grid.addWidget(self._resume, 0, 1)
         grid.addWidget(self._microphone, 1, 0)
         grid.addWidget(self._stop, 1, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
 
         # --- Preferences: settings entry point, ready for a later task
         preferences_title = _section_title("Preferences")
@@ -281,7 +302,7 @@ class OrbPanel(QWidget):
         # MVP M2: Settings opens the provider dialog (owner handles the signal).
         self._settings.setEnabled(True)
         self._settings.clicked.connect(self.settings_requested)
-        self._settings.setFixedHeight(24)
+        _fit_button(self._settings)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
@@ -296,6 +317,14 @@ class OrbPanel(QWidget):
         layout.addWidget(preferences_title)
         layout.addWidget(self._settings)
         layout.addStretch(1)
+
+    def set_activity(self, status: ActivityStatus) -> None:
+        """Show an activity state (MVP F). Verified provider is not a running task."""
+        self._status.setText(status.label)
+        self._activity.setText(status.detail)
+
+    def reset_activity(self) -> None:
+        self.set_activity(idle())
 
     def paintEvent(self, event: QPaintEvent) -> None:
         """Draw the rounded dark panel body (orb-consistent accents)."""
