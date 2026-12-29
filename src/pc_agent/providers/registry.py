@@ -134,9 +134,19 @@ class AdapterRegistry:
         return sorted(self._factories)
 
 
+_OPENAI_ALLOWED_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
+
+
 def _build_default_registry() -> AdapterRegistry:
     registry = AdapterRegistry()
-    registry.register("openai", BuiltinAdapterProfile(kind="openai", cost_visibility="none"))
+    registry.register(
+        "openai",
+        BuiltinAdapterProfile(
+            kind="openai",
+            cost_visibility="none",
+            allowed_base_hosts=_OPENAI_ALLOWED_HOSTS,
+        ),
+    )
     registry.register("groq", BuiltinAdapterProfile(kind="groq", cost_visibility="none"))
     registry.register(
         "openrouter", BuiltinAdapterProfile(kind="openrouter", cost_visibility="full")
