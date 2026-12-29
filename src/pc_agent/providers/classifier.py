@@ -45,6 +45,7 @@ from pc_agent.providers.errors import (
 __all__ = [
     "ClassifiedFailure",
     "FailurePolicy",
+    "TransportAttempt",
     "TransportFailure",
     "TransportPhase",
     "classify_finish_reason",
@@ -58,39 +59,133 @@ _CONTEXT_CODES = frozenset({"context_length_exceeded", "max_tokens_too_large"})
 _QUOTA_CODES = frozenset({"insufficient_quota", "quota_exceeded"})
 _BILLING_CODES = frozenset({"insufficient_balance"})
 _MODEL_MISSING_CODE = "model_not_found"
+_AUTH_CODES = frozenset({"invalid_api_key", "UNAUTHENTICATED"})
+_BAD_REQUEST_CODE = "invalid_request_error"
+
+#: Every error code the classifier recognises. Any other code is dropped before
+#: it can reach an exception, so provider-supplied text never becomes metadata
+#: (S0-05 R3, S0-06 §5.2). Extend only together with the matching rule above.
+_KNOWN_ERROR_CODES = frozenset(
+    _CONTEXT_CODES
+    | _QUOTA_CODES
+    | _BILLING_CODES
+    | _AUTH_CODES
+    | {_MODEL_MISSING_CODE, _BAD_REQUEST_CODE}
+)
 
 
 class TransportPhase(StrEnum):
     """Where a transport failure happened, relative to sending the request."""
 
-    CONNECT = "connect"
     POOL = "pool"
+    CONNECT = "connect"
     WRITE = "write"
     SEND = "send"
     READ = "read"
 
 
-@dataclass(frozen=True, slots=True)
-class TransportFailure:
-    """A transport-level failure with its delivery knowledge.
+#: Forward-only order of transport phases within one attempt.
+_PHASE_ORDER: tuple[TransportPhase, ...] = (
+    TransportPhase.POOL,
+    TransportPhase.CONNECT,
+    TransportPhase.WRITE,
+    TransportPhase.SEND,
+    TransportPhase.READ,
+)
 
-    ``non_delivery_proven`` is only meaningful for ``WRITE`` and ``SEND``: it
-    must be ``True`` only when the transport can prove that no bytes reached
-    the peer. Connect-phase failures are always non-delivery by definition.
-    Pool, read, and unproven write or send failures are treated as
-    ``outcome_unknown`` (S0-08 §6, conservative).
+#: Phases in which the transport may prove that no bytes reached the peer.
+_NON_DELIVERY_PROVABLE = frozenset(
+    {TransportPhase.CONNECT, TransportPhase.WRITE, TransportPhase.SEND}
+)
+
+_TRACKER_TOKEN = object()
+
+
+class TransportFailure:
+    """A transport failure with its delivery knowledge.
+
+    Can only be created by :meth:`TransportAttempt.fail`, so the phase always
+    reflects the state the attempt actually reached. Callers cannot construct
+    one directly, and cannot relabel a post-send failure as ``CONNECT``.
+
+    ``non_delivery_proven`` is ``True`` only when the transport proved that no
+    bytes reached the peer, and only in CONNECT, WRITE, or SEND. Pool and read
+    failures are always uncertain (S0-08 §6, conservative).
     """
 
-    phase: TransportPhase
-    non_delivery_proven: bool = False
+    __slots__ = ("_non_delivery_proven", "_phase")
 
-    def __post_init__(self) -> None:
-        if self.non_delivery_proven and self.phase not in (
-            TransportPhase.CONNECT,
-            TransportPhase.WRITE,
-            TransportPhase.SEND,
-        ):
-            raise ValueError(f"non-delivery cannot be proven in phase {self.phase.value!r}")
+    def __init__(self, phase: TransportPhase, non_delivery_proven: bool, *, _token: object) -> None:
+        if _token is not _TRACKER_TOKEN:
+            raise TypeError("TransportFailure is created only by TransportAttempt.fail()")
+        self._phase = phase
+        self._non_delivery_proven = non_delivery_proven
+
+    @property
+    def phase(self) -> TransportPhase:
+        return self._phase
+
+    @property
+    def non_delivery_proven(self) -> bool:
+        return self._non_delivery_proven
+
+    def __repr__(self) -> str:
+        return (
+            f"TransportFailure(phase={self._phase.value!r}, "
+            f"non_delivery_proven={self._non_delivery_proven!r})"
+        )
+
+
+class TransportAttempt:
+    """Tracks one send attempt and derives the transport phase from its state.
+
+    Phases move forward only (POOL → CONNECT → WRITE → SEND → READ). Entering
+    a phase is the only way to advance, and :meth:`fail` takes the phase from
+    the current state, so the phase cannot be chosen by the caller. A finished
+    or failed attempt cannot be reused.
+    """
+
+    def __init__(self) -> None:
+        self._phase: TransportPhase | None = None
+        self._closed = False
+
+    @property
+    def phase(self) -> TransportPhase | None:
+        """The most recently entered phase, or ``None`` before the first."""
+        return self._phase
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def enter(self, phase: TransportPhase) -> None:
+        """Advance to *phase*. Raises if the attempt is closed or the move is not forward."""
+        if self._closed:
+            raise RuntimeError("transport attempt is already closed")
+        if self._phase is not None and _PHASE_ORDER.index(phase) <= _PHASE_ORDER.index(self._phase):
+            raise RuntimeError(
+                f"transport phase cannot move from {self._phase.value!r} to {phase.value!r}"
+            )
+        self._phase = phase
+
+    def succeed(self) -> None:
+        """Close the attempt after the response was read completely."""
+        if self._closed:
+            raise RuntimeError("transport attempt is already closed")
+        if self._phase is not TransportPhase.READ:
+            raise RuntimeError("only a completed read can close a successful attempt")
+        self._closed = True
+
+    def fail(self, *, non_delivery_proven: bool = False) -> TransportFailure:
+        """Close the attempt as failed, recording the phase it actually reached."""
+        if self._closed:
+            raise RuntimeError("transport attempt is already closed")
+        if self._phase is None:
+            raise RuntimeError("cannot fail before a transport phase is entered")
+        if non_delivery_proven and self._phase not in _NON_DELIVERY_PROVABLE:
+            raise ValueError(f"non-delivery cannot be proven in phase {self._phase.value!r}")
+        self._closed = True
+        return TransportFailure(self._phase, non_delivery_proven, _token=_TRACKER_TOKEN)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,8 +214,8 @@ def classify_transport_failure(
 ) -> ProviderTimeoutError:
     """Map a transport failure to a ``TimeoutError`` with delivery knowledge.
 
-    Connect-phase failures and send-phase failures with proof of non-delivery
-    give ``outcome_unknown=False``. Everything else gives ``outcome_unknown=True``
+    Only a CONNECT failure or a SEND/WRITE failure with proof of non-delivery
+    gives ``outcome_unknown=False``. Everything else gives ``outcome_unknown=True``
     and halts the logical request.
     """
     proven_not_sent = failure.phase is TransportPhase.CONNECT or failure.non_delivery_proven
@@ -173,6 +268,10 @@ def classify_http_status(
         )
         return ClassifiedFailure(error, ambiguous)
 
+    # Drop unrecognised codes before classification: they never reach an exception.
+    if error_code is not None and error_code not in _KNOWN_ERROR_CODES:
+        error_code = None
+
     if 200 <= status_code < 300:
         return None
     if 300 <= status_code < 400:
@@ -184,7 +283,11 @@ def classify_http_status(
             )
         )
     if status_code in (401, 403):
-        return make(AuthError, "authentication failed")
+        if error_code in _AUTH_CODES:
+            return make(AuthError, "authentication failed")
+        # Bare 401/403 is not proof of a bad key (could be permissions, org, or
+        # a proxy). Surface conservatively: no retry, no account failover.
+        return make(ProviderError, "unclassified authorisation failure", ambiguous=True)
     if status_code == 402 or error_code in _BILLING_CODES:
         return make(BillingError, "billing or balance safety event")
     if status_code == 404:
@@ -195,7 +298,7 @@ def classify_http_status(
     if status_code in (400, 422):
         if error_code in _CONTEXT_CODES:
             return make(ContextTooLargeError, "context or output size too large")
-        if error_code is None:
+        if error_code != _BAD_REQUEST_CODE:
             # Ambiguous 4xx with no discriminating code: conservative, no refutation.
             return make(InvalidRequestError, "ambiguous bad request", ambiguous=True)
         return make(InvalidRequestError, "invalid request")

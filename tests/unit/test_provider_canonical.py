@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, cast
+
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
@@ -69,6 +74,106 @@ def test_request_is_immutable() -> None:
     req = _request()
     with pytest.raises(ValidationError):
         req.max_tokens = 10  # type: ignore[misc]
+
+
+def test_tool_parameters_are_deeply_immutable() -> None:
+    """A1: a frozen ToolSchema must not expose any mutable nested container."""
+    tool = ToolSchema(
+        name="open_app",
+        parameters={
+            "type": "object",
+            "properties": {"app": {"type": "string", "enum": ["a", "b"]}},
+            "required": ["app"],
+        },
+    )
+    params = cast(Mapping[str, Any], tool.parameters)
+    props = cast(Mapping[str, Any], params["properties"])
+    assert isinstance(tool.parameters, MappingProxyType)
+    assert isinstance(props, MappingProxyType)
+    assert isinstance(props["app"]["enum"], tuple)
+    with pytest.raises(TypeError):
+        tool.parameters["type"] = "string"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        props["new"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        del props["app"]  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        props["app"]["enum"].append("c")  # type: ignore[attr-defined]
+
+
+def test_tool_parameters_are_not_aliased_to_the_callers_input() -> None:
+    source: dict[str, object] = {"type": "object", "properties": {"x": {"type": "string"}}}
+    tool = ToolSchema(name="t", parameters=source)
+    source["type"] = "string"
+    cast_props = source["properties"]
+    assert isinstance(cast_props, dict)
+    cast_props["y"] = {}
+    assert tool.parameters == {"type": "object", "properties": {"x": {"type": "string"}}}
+
+
+def test_tool_parameters_reject_non_json_values() -> None:
+    with pytest.raises(ValidationError):
+        ToolSchema(name="t", parameters={"default": object()})
+    with pytest.raises(ValidationError):
+        ToolSchema(name="t", parameters={"default": float("nan")})
+    with pytest.raises(ValidationError):
+        ToolSchema(name="t", parameters={1: "non-string key"})
+
+
+def test_tool_parameters_must_be_an_object() -> None:
+    with pytest.raises(ValidationError):
+        ToolSchema(name="t", parameters=[1, 2])
+
+
+def test_tool_schema_json_round_trip_keeps_frozen_shape() -> None:
+    tool = ToolSchema(
+        name="open_app",
+        description="Open an app",
+        parameters={"type": "object", "properties": {"app": {"enum": ["a", "b"]}}},
+    )
+    dumped = tool.model_dump_json()
+    assert json.loads(dumped)["parameters"]["properties"]["app"]["enum"] == ["a", "b"]
+    again = ToolSchema.model_validate_json(dumped)
+    assert again == tool
+    assert isinstance(again.parameters, MappingProxyType)
+
+
+def test_request_json_round_trip_preserves_tool_schema_and_messages() -> None:
+    """A2: a full request, with tools and tool-call history, survives JSON."""
+    tool = ToolSchema(
+        name="open_app",
+        description="Open an app",
+        parameters={"type": "object", "properties": {"app": {"type": "string"}}},
+    )
+    req = _request(
+        messages=(
+            Message(role=Role.SYSTEM, content=(TextPart(text="be brief"),)),
+            _user("open notepad"),
+            Message(
+                role=Role.USER, content=(ImagePart(source="b64", data="aGk=", mime="image/png"),)
+            ),
+        ),
+        tools=(tool,),
+        max_tokens=256,
+        temperature=0.2,
+    )
+    dumped = req.model_dump_json()
+    again = ProviderRequest.model_validate_json(dumped)
+    assert again == req
+    assert again.model_dump_json() == dumped
+    assert again.tools is not None
+    assert isinstance(again.tools[0].parameters, MappingProxyType)
+
+
+def test_request_json_round_trip_rejects_tampered_tool_schema() -> None:
+    """Deserialisation enforces the same rules as construction."""
+    req = _request(
+        tools=(ToolSchema(name="t", parameters={"type": "object"}),),
+    )
+    payload = json.loads(req.model_dump_json())
+    payload["tools"][0]["parameters"] = ["not", "an", "object"]
+    with pytest.raises(ValidationError):
+        ProviderRequest.model_validate_json(json.dumps(payload))
 
 
 def test_request_rejects_unknown_fields() -> None:

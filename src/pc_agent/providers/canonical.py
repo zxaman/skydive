@@ -18,12 +18,21 @@ Rules (S0-08 §3):
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from decimal import Decimal
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from pc_agent.providers.capabilities import Capability
 
@@ -47,6 +56,40 @@ __all__ = [
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
+
+
+_JSON_SCALARS = (str, int, float, bool, type(None))
+
+
+def _deep_freeze(value: object, path: str) -> object:
+    """Recursively freeze a JSON-shaped value: dicts become mappingproxies and lists become tuples.
+
+    Anything that is not a JSON scalar, object or array is rejected, so a frozen
+    value always round-trips through JSON.
+    """
+    if isinstance(value, Mapping):
+        frozen: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"{path}: object keys must be strings")
+            frozen[key] = _deep_freeze(item, f"{path}.{key}")
+        return MappingProxyType(frozen)
+    if isinstance(value, list | tuple):
+        return tuple(_deep_freeze(item, f"{path}[]") for item in value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{path}: non-finite numbers are not JSON")
+    if isinstance(value, _JSON_SCALARS):
+        return value
+    raise ValueError(f"{path}: {type(value).__name__} is not JSON-serialisable")
+
+
+def _thaw(value: object) -> object:
+    """Convert a frozen JSON-shaped value back to plain dicts and lists for output."""
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple | list):
+        return [_thaw(item) for item in value]
+    return value
 
 
 class Role(StrEnum):
@@ -120,13 +163,30 @@ class Message(BaseModel):
 
 
 class ToolSchema(BaseModel):
-    """Tool declaration in the canonical OpenAI JSON-schema dialect (S0-08 §3)."""
+    """Tool declaration in the canonical OpenAI JSON-schema dialect (S0-08 §3).
+
+    ``parameters`` is deeply immutable: nested objects are ``MappingProxyType``
+    and arrays are tuples, so no caller can mutate a validated schema. The
+    annotation is ``object`` on purpose: a ``dict[...]`` annotation makes
+    pydantic copy the value back into a mutable dict.
+    """
 
     model_config = _FROZEN
 
     name: str = Field(min_length=1)
     description: str = ""
-    parameters: dict[str, object] = Field(default_factory=dict)
+    parameters: object = Field(default_factory=lambda: MappingProxyType({}))
+
+    @field_validator("parameters", mode="before")
+    @classmethod
+    def _freeze_parameters(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            raise ValueError("tool parameters must be a JSON object")
+        return _deep_freeze(value, "parameters")
+
+    @field_serializer("parameters")
+    def _serialize_parameters(self, value: object) -> object:
+        return _thaw(value)
 
 
 class ToolCall(BaseModel):

@@ -12,6 +12,7 @@ import pytest
 from pc_agent.providers.canonical import FinishReason
 from pc_agent.providers.classifier import (
     FailurePolicy,
+    TransportAttempt,
     TransportFailure,
     TransportPhase,
     classify_finish_reason,
@@ -35,36 +36,114 @@ from pc_agent.providers.errors import (
 )
 from pc_agent.providers.errors import TimeoutError as ProviderTimeoutError
 
-# --- transport layer (S0-08 §6 rows 1-2 of the transport family) -------------
+# --- transport layer (S0-08 §6, S0-07 §3) ------------------------------------
+
+
+def _failure_in(phase: TransportPhase, *, non_delivery_proven: bool = False) -> TransportFailure:
+    """Drive a real attempt to *phase* and fail it there."""
+    order = (
+        TransportPhase.POOL,
+        TransportPhase.CONNECT,
+        TransportPhase.WRITE,
+        TransportPhase.SEND,
+        TransportPhase.READ,
+    )
+    attempt = TransportAttempt()
+    for step in order[: order.index(phase) + 1]:
+        attempt.enter(step)
+    return attempt.fail(non_delivery_proven=non_delivery_proven)
 
 
 @pytest.mark.parametrize(
-    ("failure", "outcome_unknown"),
+    ("phase", "proven", "outcome_unknown"),
     [
         # Connect-phase failure: request never left the process.
-        (TransportFailure(TransportPhase.CONNECT), False),
+        (TransportPhase.CONNECT, False, False),
         # Send-phase failure with proof that no bytes were delivered.
-        (TransportFailure(TransportPhase.SEND, non_delivery_proven=True), False),
-        (TransportFailure(TransportPhase.WRITE, non_delivery_proven=True), False),
+        (TransportPhase.SEND, True, False),
+        (TransportPhase.WRITE, True, False),
         # Send-phase failure without proof: delivery unknown, halt.
-        (TransportFailure(TransportPhase.SEND), True),
-        (TransportFailure(TransportPhase.WRITE), True),
+        (TransportPhase.SEND, False, True),
+        (TransportPhase.WRITE, False, True),
         # After-send read, and pool, are uncertain per S0-08 §6.
-        (TransportFailure(TransportPhase.READ), True),
-        (TransportFailure(TransportPhase.POOL), True),
+        (TransportPhase.READ, False, True),
+        (TransportPhase.POOL, False, True),
     ],
 )
-def test_transport_failure_outcome_matrix(failure: TransportFailure, outcome_unknown: bool) -> None:
-    error = classify_transport_failure(failure)
+def test_transport_failure_outcome_matrix(
+    phase: TransportPhase, proven: bool, outcome_unknown: bool
+) -> None:
+    error = classify_transport_failure(_failure_in(phase, non_delivery_proven=proven))
     assert isinstance(error, ProviderTimeoutError)
     assert error.outcome_unknown is outcome_unknown
 
 
 def test_non_delivery_cannot_be_claimed_for_read_or_pool() -> None:
-    with pytest.raises(ValueError):
-        TransportFailure(TransportPhase.READ, non_delivery_proven=True)
-    with pytest.raises(ValueError):
-        TransportFailure(TransportPhase.POOL, non_delivery_proven=True)
+    for phase in (TransportPhase.READ, TransportPhase.POOL):
+        with pytest.raises(ValueError):
+            _failure_in(phase, non_delivery_proven=True)
+
+
+def test_transport_failure_cannot_be_constructed_by_callers() -> None:
+    """A caller cannot label a failure as CONNECT to make it retryable."""
+    with pytest.raises(TypeError):
+        TransportFailure(TransportPhase.CONNECT, False, _token=None)
+
+
+def test_phase_is_derived_from_attempt_state_not_from_caller() -> None:
+    attempt = TransportAttempt()
+    attempt.enter(TransportPhase.CONNECT)
+    attempt.enter(TransportPhase.WRITE)
+    attempt.enter(TransportPhase.SEND)
+    attempt.enter(TransportPhase.READ)
+    failure = attempt.fail()
+    assert failure.phase is TransportPhase.READ
+    assert failure.non_delivery_proven is False
+    assert classify_transport_failure(failure).outcome_unknown is True
+
+
+def test_post_send_failure_is_never_retryable_or_failover_eligible() -> None:
+    """Uncertain delivery halts: no retry, no failover, no refutation."""
+    for phase in (TransportPhase.SEND, TransportPhase.READ, TransportPhase.POOL):
+        error = classify_transport_failure(_failure_in(phase))
+        policy = policy_for(error)
+        assert policy == FailurePolicy(False, False, False, True), phase
+
+
+def test_attempt_phases_move_forward_only() -> None:
+    attempt = TransportAttempt()
+    attempt.enter(TransportPhase.CONNECT)
+    attempt.enter(TransportPhase.SEND)
+    with pytest.raises(RuntimeError):
+        attempt.enter(TransportPhase.CONNECT)
+    with pytest.raises(RuntimeError):
+        attempt.enter(TransportPhase.SEND)
+
+
+def test_attempt_cannot_fail_before_a_phase_is_entered() -> None:
+    with pytest.raises(RuntimeError):
+        TransportAttempt().fail()
+
+
+def test_closed_attempt_cannot_be_reused() -> None:
+    attempt = TransportAttempt()
+    attempt.enter(TransportPhase.CONNECT)
+    attempt.fail()
+    assert attempt.closed is True
+    with pytest.raises(RuntimeError):
+        attempt.fail()
+    with pytest.raises(RuntimeError):
+        attempt.enter(TransportPhase.READ)
+
+
+def test_success_requires_a_completed_read() -> None:
+    attempt = TransportAttempt()
+    attempt.enter(TransportPhase.SEND)
+    with pytest.raises(RuntimeError):
+        attempt.succeed()
+    attempt.enter(TransportPhase.READ)
+    attempt.succeed()
+    assert attempt.closed is True
 
 
 # --- status layer (S0-08 §6) --------------------------------------------------
@@ -73,8 +152,10 @@ def test_non_delivery_cannot_be_claimed_for_read_or_pool() -> None:
 @pytest.mark.parametrize(
     ("status", "code", "expected_cls", "ambiguous"),
     [
-        (401, None, AuthError, False),
         (403, "invalid_api_key", AuthError, False),
+        (401, "UNAUTHENTICATED", AuthError, False),
+        (401, None, ProviderError, True),  # bare 401: not proof of a bad key
+        (403, None, ProviderError, True),  # bare 403: permissions, not auth
         (402, None, BillingError, False),
         (400, "insufficient_balance", BillingError, False),
         (404, "model_not_found", ModelUnavailableError, False),
@@ -207,13 +288,39 @@ def test_slice_one_never_produces_unsupported_capability() -> None:
                 assert not isinstance(result.error, UnsupportedCapabilityError)
 
 
-def test_classifier_messages_are_fixed_strings_without_provider_content() -> None:
-    """The classifier receives only metadata, so messages cannot echo bodies."""
-    secret = "sk-test-DO-NOT-LEAK"
-    for status in (400, 401, 404, 429, 500):
-        result = classify_http_status(status, error_code=None)
+def test_provider_supplied_error_code_never_reaches_the_error() -> None:
+    """Real leak path: a hostile code in the response must not reach any surface.
+
+    The classifier copies ``error_code`` into the exception. Only allowlisted
+    codes may survive, so a secret or free text placed in that field is dropped
+    (S0-05 R3, S0-06 §5.2).
+    """
+    secret = "sk-live-DO-NOT-LEAK-0123456789"
+    hostile = f"invalid key {secret} for user@example.com"
+    for status in (400, 401, 403, 404, 429, 500):
+        result = classify_http_status(status, error_code=hostile)
         assert result is not None
-        assert secret not in str(result.error)
+        err = result.error
+        assert err.error_code is None
+        for surface in (str(err), repr(err), str(err.args)):
+            assert secret not in surface
+            assert "user@example.com" not in surface
+
+
+def test_hostile_code_does_not_change_classification_of_bare_auth_status() -> None:
+    """An unrecognised code must not promote 401/403 to AuthError."""
+    for status in (401, 403):
+        result = classify_http_status(status, error_code="this is not a real code")
+        assert result is not None
+        assert type(result.error) is ProviderError
+        assert result.ambiguous is True
+        assert policy_for(result.error) == FailurePolicy(False, False, False, False)
+
+
+def test_allowlisted_codes_are_kept_verbatim() -> None:
+    result = classify_http_status(429, error_code="quota_exceeded")
+    assert result is not None
+    assert result.error.error_code == "quota_exceeded"
 
 
 def _sample(cls: type[ProviderError]) -> ProviderError:
