@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1–S4.4 and S4.5.1 + S4.5.2 merged; S4.5.3 complete, PR #14 open — Windows verification pending) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1–S4.4 and S4.5.1 + S4.5.2 merged; S4.5.3 merged (PR #14, merge `00de095`), Windows verification pending) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Independent review + Windows 11 verification of PR #14 (S4.5.3 contextual panel UI foundation + signal-shutdown defect fix) |
+| **Next** | Windows 11 verification of S4.5.3 (contextual panel UI foundation + signal-shutdown defect fix, merged via PR #14) |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
