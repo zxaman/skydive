@@ -82,6 +82,12 @@ def get_spec(kind: str) -> ProviderSpec | None:
     return next((spec for spec in CATALOG if spec.kind == kind), None)
 
 
+def is_routable_kind(kind: str) -> bool:
+    """True only for a catalogued kind whose adapter exists in this build."""
+    spec = get_spec(kind)
+    return spec is not None and spec.adapter_available
+
+
 def _is_hidden(ch: str) -> bool:
     """Whitespace, control, or format characters (BOM, zero-width space, etc.)."""
     return ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf")

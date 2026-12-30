@@ -19,7 +19,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -34,6 +34,14 @@ from pydantic_settings import (
 
 from pc_agent.errors import ConfigError
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
+from pc_agent.providers.migration import (
+    MigrationError,
+    atomic_write_bytes,
+    encode_document,
+    migrate_providers_payload,
+    needs_migration,
+    write_migrated_document,
+)
 from pc_agent.providers.registry import (
     ConnectionResolution,
     resolved_connections,
@@ -257,56 +265,61 @@ class AppConfig(BaseSettings):
         return target
 
 
+def _validate_providers_section(section: Mapping[str, Any]) -> None:
+    ProvidersConfig.model_validate(dict(section))
+
+
 def save_provider_items(items: Sequence[ConnectionConfig], path: Path | None = None) -> Path:
     """Write the provider connection list, changing nothing else on disk.
 
     ``AppConfig.save`` writes the environment-merged model. A ``PC_AGENT_*``
     override would then be copied into the file and look like a saved
     setting. This function reads the raw file, replaces only
-    ``providers.items``, keeps the file's other ``providers`` keys as they are,
-    and drops the legacy MVP M2 ``active`` key. Its value is migrated into the
-    per-connection fields, so keeping it would undo the user's latest choice
-    on the next load.
+    ``providers.items``, and keeps the file's other ``providers`` keys.
 
-    The result is validated before anything is written, and the write is atomic.
+    When the file still holds pre-A1 data (``role``, ``active``,
+    ``selected_model`` or no ``failover``), the A1 migration runs first. The
+    original is backed up to ``config.json.pre-a1.bak`` by exclusive create and
+    verified before it is replaced (A1 §7.4). Otherwise the write is atomic.
 
     Raises:
-        ConfigError: the file is not a JSON object, cannot be parsed, or the
-            result would be invalid. The file is left unchanged.
+        ConfigError: the file is not a JSON object, cannot be parsed, is from a
+            newer schema version, or the result would be invalid. The file is
+            left unchanged.
     """
     target = path if path is not None else config_file_path()
     try:
-        raw = target.read_text(encoding="utf-8")
+        original = target.read_bytes()
     except FileNotFoundError:
-        raw = ""
+        original = b""
     except OSError as exc:
         raise ConfigError("configuration file could not be read; it was not changed") from exc
     try:
+        raw = original.decode("utf-8") if original.strip() else ""
         parsed: Any = json.loads(raw) if raw.strip() else {}
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ConfigError("configuration file is not valid JSON; it was not changed") from exc
     if not isinstance(parsed, dict):
         raise ConfigError("configuration file is not a JSON object; it was not changed")
     existing = parsed.get("providers")
-    providers_raw: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-    providers_raw.pop("active", None)
+    existing_raw: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    if existing_raw.get("version", 1) != 1:
+        raise ConfigError("configuration file was written by a newer version; it was not changed")
+    legacy = bool(original.strip()) and needs_migration(existing_raw)
+    providers_raw: dict[str, Any] = dict(existing_raw)
     providers_raw["items"] = [item.model_dump(mode="json") for item in items]
+    providers_raw, _report = migrate_providers_payload(providers_raw)
     try:
         ProvidersConfig.model_validate(providers_raw)
     except ValidationError as exc:
         raise ConfigError("provider configuration would be invalid; it was not saved") from exc
     parsed["providers"] = providers_raw
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=target.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(parsed, handle, indent=2, ensure_ascii=False, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+    if legacy:
+        try:
+            write_migrated_document(target, original, parsed, _validate_providers_section)
+        except MigrationError as exc:
+            raise ConfigError(str(exc)) from exc
+    else:
+        atomic_write_bytes(target, encode_document(parsed))
     return target

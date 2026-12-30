@@ -55,10 +55,10 @@ def _with_openai() -> ProvidersConfig:
 # -- adding providers and roles -----------------------------------------------
 
 
-def test_first_added_provider_becomes_primary() -> None:
+def test_first_added_provider_is_primary_by_priority() -> None:
     providers = add_provider(ProvidersConfig(), "openai")
-    assert [(c.id, c.role, c.enabled) for c in providers.items] == [
-        (DEFAULT_OPENAI_CONNECTION_ID, "primary", True)
+    assert [(c.id, c.priority, c.enabled) for c in providers.items] == [
+        (DEFAULT_OPENAI_CONNECTION_ID, 0, True)
     ]
 
 
@@ -78,21 +78,23 @@ def test_a_provider_cannot_be_added_twice() -> None:
         add_provider(_with_openai(), "openai")
 
 
-def test_exactly_one_primary_and_set_primary_moves_it() -> None:
+def test_set_primary_moves_the_connection_to_priority_zero() -> None:
     providers = _with_openai()
-    assert [c.role for c in providers.items] == ["primary"]
-    # A second enabled provider would be secondary. Only OpenAI has an adapter,
-    # so the multi-provider election is exercised with a second connection built
-    # directly, using the same validation as the public path.
+    assert [c.priority for c in providers.items] == [0]
+    # Only OpenAI has an adapter, so the multi-connection case is built directly,
+    # using the same validation as the public path.
     second = ConnectionConfig(id="openai-backup", kind="openai", models=[], enabled=True)
     both = ProvidersConfig.model_validate(
         {**providers.model_dump(), "items": [*providers.model_dump()["items"], second.model_dump()]}
     )
-    assert [c.role for c in both.items] == ["primary", "secondary"]
+    assert [(c.id, c.priority) for c in both.items] == [
+        (DEFAULT_OPENAI_CONNECTION_ID, 0),
+        ("openai-backup", 1),
+    ]
     moved = set_primary(both, "openai-backup")
-    assert [(c.id, c.role) for c in moved.items] == [
-        (DEFAULT_OPENAI_CONNECTION_ID, "secondary"),
-        ("openai-backup", "primary"),
+    assert [(c.id, c.priority) for c in moved.items] == [
+        (DEFAULT_OPENAI_CONNECTION_ID, 1),
+        ("openai-backup", 0),
     ]
 
 
@@ -106,7 +108,7 @@ def test_a_disabled_provider_cannot_be_made_primary() -> None:
         set_primary(base, DEFAULT_OPENAI_CONNECTION_ID)
 
 
-def test_removing_the_primary_promotes_the_next_enabled_provider() -> None:
+def test_removing_the_primary_renumbers_so_the_next_provider_is_primary() -> None:
     providers = _with_openai()
     second = ConnectionConfig(id="openai-backup", kind="openai", models=[])
     data = providers.model_dump()
@@ -114,7 +116,7 @@ def test_removing_the_primary_promotes_the_next_enabled_provider() -> None:
     both = ProvidersConfig.model_validate(data)
     updated, ref = remove_provider(both, DEFAULT_OPENAI_CONNECTION_ID)
     assert ref is None
-    assert [(c.id, c.role) for c in updated.items] == [("openai-backup", "primary")]
+    assert [(c.id, c.priority) for c in updated.items] == [("openai-backup", 0)]
 
 
 def test_removing_returns_the_credential_ref_to_delete() -> None:

@@ -79,7 +79,7 @@ def test_set_primary_is_persisted(tmp_path: Path) -> None:
     ctl, _creds, path = _controller(tmp_path)
     ctl.add_provider("openai")
     ctl.set_primary(OPENAI)
-    assert _file(path)["providers"]["items"][0]["role"] == "primary"
+    assert _file(path)["providers"]["items"][0]["priority"] == 0
 
 
 def test_test_connection_uses_the_saved_model(
@@ -151,7 +151,7 @@ def test_legacy_active_selection_is_migrated_and_removed_on_next_save(tmp_path: 
     )
     ctl = SettingsController(path, CredentialService(InMemoryCredentialStore()))
     conn = ctl.connection_for(OPENAI)
-    assert conn is not None and conn.role == "primary" and conn.selected_model == "gpt-old"
+    assert conn is not None and conn.priority == 0 and conn.selected_model == "gpt-old"
 
     ctl.choose_model(OPENAI, "gpt-new")
     saved = _file(path)["providers"]

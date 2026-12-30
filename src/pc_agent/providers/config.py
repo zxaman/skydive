@@ -14,10 +14,14 @@ Secrets never appear here — only opaque ``credential_ref`` values
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from pc_agent.providers.catalog import is_routable_kind
+from pc_agent.providers.migration import migrate_providers_payload
 
 __all__ = [
     "SLUG_PATTERN",
@@ -28,6 +32,9 @@ __all__ = [
     "PricingClaim",
     "ProvidersConfig",
     "SelectionConfig",
+    "primary_connection",
+    "renumber_routable",
+    "routable_order",
 ]
 
 #: Immutable connection id (S0-01 §1) — generated once, never derived
@@ -109,12 +116,29 @@ class ConnectionConfig(BaseModel):
     billing_consent: Literal["free_only", "allow_credits", "allow_paid"] = "free_only"
     priority: int = 100
     enabled: bool = True
-    #: Exactly one enabled connection is primary; the rest are secondary.
-    #: Enforced by ProvidersConfig (MVP provider management, no failover yet).
-    role: Literal["primary", "secondary"] = "secondary"
-    #: The model the user chose for this provider (kept per connection).
-    selected_model: str | None = Field(default=None, min_length=1, max_length=128)
+    #: Ordered model ids the user routes through this connection (A1-16). The
+    #: first entry is the model the user selected. Stored list, not a choice.
+    routing_models: list[str] = Field(default_factory=list)
     models: list[ModelConfig]
+
+    @property
+    def selected_model(self) -> str | None:
+        """The model the user selected: ``routing_models[0]``, or ``None``.
+
+        Read-only. ``selected_model`` is no longer stored (A1 §7.3); the value
+        lives in ``routing_models``.
+        """
+        return self.routing_models[0] if self.routing_models else None
+
+    @field_validator("routing_models")
+    @classmethod
+    def _routing_models_shape(cls, value: list[str]) -> list[str]:
+        for model_id in value:
+            if not 1 <= len(model_id) <= 128:
+                raise ValueError("routing_models entries must be 1 to 128 characters")
+        if len(set(value)) != len(value):
+            raise ValueError("routing_models must not repeat a model id")
+        return value
 
     @field_validator("credential_ref")
     @classmethod
@@ -134,10 +158,14 @@ class SelectionConfig(BaseModel):
 
 
 class FailoverConfig(BaseModel):
-    """Attempt-chain budget (S0-01 §2) — defaults are the recorded S0 proposals."""
+    """Attempt-chain budget (S0-01 §2) — defaults are the recorded S0 proposals.
+
+    ``enabled`` defaults to ``False`` (A1-19). Failover itself is S5.
+    """
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
+    enabled: bool = False
     max_attempts: int = 4
     retry_budget_s: float = 30.0
     backoff_base_s: float = 0.5
@@ -155,44 +183,34 @@ class ProvidersConfig(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _migrate_and_heal_roles(cls, data: object) -> object:
-        """Upgrade the MVP M2 ``active`` field and repair primary election.
+    def _migrate_legacy_payload(cls, data: object) -> object:
+        """Run the A1 §7.3 migration in memory, before strict validation (A1-20).
 
-        - Legacy ``active: {connection_id, model_id}`` becomes that connection's
-          ``role="primary"`` and ``selected_model``. The key is then removed, so
-          files written by M2 keep loading and are rewritten in the new shape.
-        - Disabled connections are never primary.
-        - When enabled connections exist but none is primary, the first enabled
-          one is promoted. This repairs a file edited by hand; it is not failover.
+        Pure: nothing is written here. The file changes only on an explicit save.
+        Load, import and save all pass through this validator.
         """
         if not isinstance(data, dict):
             return data
-        data = dict(data)
-        legacy = data.pop("active", None)
-        items = data.get("items")
-        if not isinstance(items, list):
-            return data
-        items = [dict(item) if isinstance(item, dict) else item for item in items]
-        data["items"] = items
-        if isinstance(legacy, dict):
-            for item in items:
-                if isinstance(item, dict) and item.get("id") == legacy.get("connection_id"):
-                    item["role"] = "primary"
-                    item["selected_model"] = legacy.get("model_id")
-        for item in items:
-            if isinstance(item, dict) and item.get("enabled", True) is False:
-                item["role"] = "secondary"
-        enabled = [item for item in items if isinstance(item, dict) and item.get("enabled", True)]
-        if enabled and not any(item.get("role") == "primary" for item in enabled):
-            enabled[0]["role"] = "primary"
-        return data
+        migrated, _report = migrate_providers_payload(data)
+        return migrated
 
     @model_validator(mode="after")
-    def _single_primary(self) -> ProvidersConfig:
-        """At most one enabled connection may be primary (ambiguity is an error)."""
-        primaries = [c.id for c in self.items if c.enabled and c.role == "primary"]
-        if len(primaries) > 1:
-            raise ValueError(f"more than one primary provider: {primaries!r}")
+    def _unique_routable_priorities(self) -> ProvidersConfig:
+        """PR-5: enabled routable connections never share a priority.
+
+        Priority is the single ordering source (A1 §5.2), so a tie would make
+        the primary ambiguous.
+        """
+        seen: dict[int, str] = {}
+        for conn in self.items:
+            if not (conn.enabled and is_routable_kind(conn.kind)):
+                continue
+            if conn.priority in seen:
+                raise ValueError(
+                    f"connections {seen[conn.priority]!r} and {conn.id!r} share priority "
+                    f"{conn.priority}"
+                )
+            seen[conn.priority] = conn.id
         return self
 
     @model_validator(mode="after")
@@ -214,3 +232,33 @@ class ProvidersConfig(BaseModel):
                     )
                 seen_models.add(model.model_id)
         return self
+
+
+def routable_order(items: Sequence[ConnectionConfig]) -> list[ConnectionConfig]:
+    """Enabled routable connections in candidate order: priority, then id (A1-06)."""
+    candidates = [c for c in items if c.enabled and is_routable_kind(c.kind)]
+    return sorted(candidates, key=lambda c: (c.priority, c.id))
+
+
+def primary_connection(items: Sequence[ConnectionConfig]) -> ConnectionConfig | None:
+    """The primary: the first routable candidate (A1 §5.2). ``None`` if none exists."""
+    order = routable_order(items)
+    return order[0] if order else None
+
+
+def renumber_routable(
+    items: Sequence[ConnectionConfig], first_id: str | None = None
+) -> list[ConnectionConfig]:
+    """Renumber enabled routable connections ``0..n-1`` (PR-5).
+
+    *first_id*, when given, is placed first; the rest keep their relative order.
+    Disabled and quarantined connections keep their priority values.
+    """
+    order = routable_order(items)
+    if first_id is not None:
+        order = [c for c in order if c.id == first_id] + [c for c in order if c.id != first_id]
+    index = {conn.id: position for position, conn in enumerate(order)}
+    return [
+        item.model_copy(update={"priority": index[item.id]}) if item.id in index else item
+        for item in items
+    ]

@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from pc_agent.providers.catalog import ProviderSpec
-from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
+from pc_agent.providers.config import ConnectionConfig, ProvidersConfig, primary_connection
 from pc_agent.providers.setup import ConnectionTestResult, SetupError
 from pc_agent.ui.activity_state import (
     ActivityStatus,
@@ -255,7 +255,8 @@ class SettingsDialog(QDialog):
         if not self._config_readable():
             return
         config = self._current_config()
-        primary_kinds = {c.kind for c in config.items if c.role == "primary" and c.enabled}
+        primary = primary_connection(config.items)
+        primary_kinds = {primary.kind} if primary is not None else set()
         configured = {c.kind: c for c in config.items}
         keep = self._selected_kind
         self._list.blockSignals(True)
@@ -312,7 +313,11 @@ class SettingsDialog(QDialog):
             return
 
         self._add.setEnabled(False)
-        self._role.setText(f"Role: {conn.role}" + ("" if conn.enabled else " (disabled)"))
+        primary_conn = primary_connection(self._current_config().items)
+        role_word = (
+            "primary" if primary_conn is not None and primary_conn.id == conn.id else "secondary"
+        )
+        self._role.setText(f"Role: {role_word}" + ("" if conn.enabled else " (disabled)"))
         has_key = conn.credential_ref is not None
         self._key_status.setText(
             "API key saved in Windows Credential Manager. The key is hidden."
@@ -325,7 +330,9 @@ class SettingsDialog(QDialog):
         self._key_save.setVisible(not has_key or self._key_mode)
         self._key_replace.setVisible(has_key and not self._key_mode)
         self._test.setEnabled(has_key)
-        self._make_primary.setEnabled(conn.role != "primary" and conn.enabled)
+        primary = primary_connection(self._current_config().items)
+        is_primary = primary is not None and primary.id == conn.id
+        self._make_primary.setEnabled(not is_primary and conn.enabled)
         self._fill_model_choices(conn)
         if self._test_result is not None:
             self._test_status.setText(self._test_result.message)

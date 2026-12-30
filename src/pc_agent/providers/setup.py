@@ -7,8 +7,9 @@ and returns a new, re-validated one. The input is never mutated.
   opaque ``credential_ref`` and nothing else.
 - Each provider has its own key rules (:mod:`pc_agent.providers.catalog`)
   and its own model selection (``ConnectionConfig.selected_model``).
-- Exactly one enabled provider is primary. Adding a provider makes it
-  secondary once a primary exists. There is no automatic failover.
+- Priority is the only ordering source (A1 §5.2). The primary is the first
+  enabled routable connection by priority. Adding a provider puts it last.
+  Setting a primary moves it to priority 0. There is no automatic failover.
 - The connection test is read-only (lists models, sends no prompt). It runs
   only for providers with an adapter. Its results carry fixed text and the
   HTTP status code, never provider text, request data, or the key.
@@ -27,9 +28,14 @@ from pc_agent.providers.catalog import (
     KeyFormatError,
     ProviderSpec,
     get_spec,
+    is_routable_kind,
     validate_api_key,
 )
-from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
+from pc_agent.providers.config import (
+    ConnectionConfig,
+    ProvidersConfig,
+    renumber_routable,
+)
 from pc_agent.providers.credentials import (
     CredentialError,
     CredentialNotFoundError,
@@ -144,7 +150,7 @@ def _spec_for(conn: ConnectionConfig) -> ProviderSpec:
 def add_provider(providers: ProvidersConfig, kind: str) -> ProvidersConfig:
     """Add a provider. Refused unless its adapter exists in this build.
 
-    The first enabled provider becomes primary; later ones are secondary.
+    The new connection gets the next priority after the enabled routable ones.
     """
     spec = get_spec(kind)
     if spec is None:
@@ -153,28 +159,29 @@ def add_provider(providers: ProvidersConfig, kind: str) -> ProvidersConfig:
         raise SetupError("this provider has no adapter in this build")
     if any(item.kind == kind for item in providers.items):
         raise SetupError("this provider is already configured")
-    has_primary = any(c.enabled and c.role == "primary" for c in providers.items)
+    ordered = [c.priority for c in providers.items if c.enabled and is_routable_kind(c.kind)]
     new = ConnectionConfig(
         id=spec.default_connection_id,
         kind=kind,
         label=spec.display_name,
         enabled=True,
-        role="secondary" if has_primary else "primary",
+        priority=max(ordered) + 1 if ordered else 0,
         models=[],
     )
     return _revalidate(providers, [*providers.items, new])
 
 
 def set_primary(providers: ProvidersConfig, connection_id: str) -> ProvidersConfig:
-    """Make *connection_id* the only primary. It must be enabled."""
+    """Make *connection_id* the primary: priority 0, the others renumbered 1..n.
+
+    It must be enabled and routable. Other connections keep their relative order.
+    """
     target = _find(providers, connection_id)
     if not target.enabled:
         raise SetupError("a disabled provider cannot be primary")
-    items = [
-        item.model_copy(update={"role": "primary" if item.id == connection_id else "secondary"})
-        for item in providers.items
-    ]
-    return _revalidate(providers, items)
+    if not is_routable_kind(target.kind):
+        raise SetupError("this provider is not available in this build")
+    return _revalidate(providers, renumber_routable(providers.items, first_id=connection_id))
 
 
 def remove_provider(
@@ -182,12 +189,12 @@ def remove_provider(
 ) -> tuple[ProvidersConfig, str | None]:
     """Remove a provider. Returns the new config and the credential ref to delete.
 
-    If the removed provider was primary, the first remaining enabled provider
-    is promoted. The caller saves the config first, then deletes the key.
+    The remaining enabled providers are renumbered, so the next one by priority
+    becomes primary. The caller saves the config first, then deletes the key.
     """
     target = _find(providers, connection_id)
     remaining = [item for item in providers.items if item.id != connection_id]
-    return _revalidate(providers, remaining), target.credential_ref
+    return _revalidate(providers, renumber_routable(remaining)), target.credential_ref
 
 
 def store_api_key(
@@ -226,7 +233,8 @@ def select_model(providers: ProvidersConfig, connection_id: str, model_id: str) 
     if not _MODEL_ID.fullmatch(cleaned):
         raise SetupError("the model identifier is invalid")
     conn = _find(providers, connection_id)
-    updated = conn.model_copy(update={"selected_model": cleaned})
+    others = [m for m in conn.routing_models if m != cleaned]
+    updated = conn.model_copy(update={"routing_models": [cleaned, *others]})
     items = [updated if item.id == connection_id else item for item in providers.items]
     return _revalidate(providers, items)
 
