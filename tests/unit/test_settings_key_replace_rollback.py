@@ -194,3 +194,47 @@ def test_first_save_failure_still_deletes_the_new_key(
     with pytest.raises(SetupError, match="not kept"):
         ctl.save_api_key(OPENAI, KEY_NEW)
     assert creds.list_refs() == []
+
+
+# -- F-1: a failed rollback delete on first save is reported honestly ---------
+
+
+class _DeleteRaises(InMemoryCredentialStore):
+    """Writes succeed; every delete fails. Simulates a Credential Manager refusal."""
+
+    def delete(self, ref: str) -> None:
+        raise CredentialError("injected delete failure", ref=ref)
+
+
+def test_first_save_rollback_delete_failure_is_reported_and_the_key_is_still_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _DeleteRaises()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"app_name": "x"}), encoding="utf-8")
+    ctl = SettingsController(path, CredentialService(store))
+    ctl.add_provider("openai")
+
+    def refuse(*_: object, **__: object) -> None:
+        raise ConfigError("disk full")
+
+    monkeypatch.setattr(sc, "save_provider_items", refuse)
+    with pytest.raises(SetupError) as info:
+        ctl.save_api_key(OPENAI, KEY_NEW)
+
+    message = str(info.value)
+    # The configuration failure and the surviving credential are both stated.
+    assert "could not be saved" in message
+    assert "could not be deleted" in message
+    assert "may still be stored" in message
+    assert "Credential Manager" in message
+    assert "Remove it manually" in message
+    # Never a claim of successful cleanup after a failed delete.
+    assert "so the key was not kept." not in message
+    assert "was deleted" not in message
+    assert "removed" not in message.lower()
+    assert store.list_refs() != []  # the credential really remains (the delete failed)
+    _no_secret_in(message)
+    assert info.value.__cause__ is None  # no chained detail
+    captured = capsys.readouterr()
+    _no_secret_in(captured.out + captured.err)

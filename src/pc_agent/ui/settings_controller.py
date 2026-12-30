@@ -9,7 +9,6 @@ the config holds the opaque ref.
 
 from __future__ import annotations
 
-import contextlib
 import json
 from pathlib import Path
 from typing import Literal
@@ -43,7 +42,13 @@ __all__ = ["RemovalOutcome", "SettingsController", "removal_message"]
 
 #: What happened to a removed connection's key (F3). Never reported as deleted
 #: unless the store accepted the delete.
-RemovalOutcome = Literal["none", "deleted", "delete_failed"]
+RemovalOutcome = Literal["none", "deleted", "delete_failed", "kept_shared"]
+
+_CONFIG_FAILED_KEY_STILL_STORED = (
+    "The configuration could not be saved, so this key is not used. It could not be "
+    "deleted from Windows Credential Manager and may still be stored there. "
+    "Remove it manually in Credential Manager."
+)
 
 #: Shown when a choice is not one of the models the provider listed (F4).
 _MODEL_NOT_LISTED = (
@@ -57,6 +62,8 @@ def removal_message(label: str, outcome: RemovalOutcome) -> str:
         return f"{label} was removed. No API key was saved for it."
     if outcome == "deleted":
         return f"{label} was removed. No API key for it remains in Windows Credential Manager."
+    if outcome == "kept_shared":
+        return f"{label} was removed. Its API key is kept because another connection still uses it."
     return (
         f"{label} was removed from your settings, but its API key could not be deleted from "
         "Windows Credential Manager. The key may still be stored there. Remove it manually in "
@@ -194,8 +201,9 @@ class SettingsController:
             try:
                 self._persist(updated)
             except SetupError:
-                if new_ref is not None:
-                    self._best_effort_delete(new_ref)
+                if new_ref is not None and not self._delete_quietly(new_ref):
+                    # F-1: never report a clean rollback when the credential survived.
+                    raise SetupError(_CONFIG_FAILED_KEY_STILL_STORED) from None
                 raise SetupError(
                     "The configuration could not be saved, so the key was not kept."
                 ) from None
@@ -222,11 +230,14 @@ class SettingsController:
                 "The configuration could not be saved. The previous API key is still in use."
             ) from None
 
-    def _best_effort_delete(self, ref: str) -> None:
-        # Used only by the first-save rollback (the new key is removed because the
-        # configuration was not saved). Removal reports its own outcome instead.
-        with contextlib.suppress(CredentialError):
+    def _delete_quietly(self, ref: str) -> bool:
+        """Delete a credential used by the first-save rollback. True only if the store
+        accepted the delete. Never raises and never logs the secret."""
+        try:
             self._credentials.delete(ref)
+        except CredentialError:
+            return False
+        return True
 
     def replace_api_key(self, connection_id: str, secret: str) -> None:
         """Same rule as first entry: validated, stored in place, ref unchanged."""
@@ -278,7 +289,8 @@ class SettingsController:
     def remove_provider(self, connection_id: str) -> RemovalOutcome:
         """Remove a connection, catalogued or quarantined (F3).
 
-        The configuration is saved first; if that fails, no key is touched. Then the
+        The configuration is saved first; if that fails, no key is touched. A
+        credential still used by another connection is kept (F-2). Otherwise the
         key is deleted, and the outcome says whether the delete succeeded. A failed
         delete is reported, never hidden.
         """
@@ -288,6 +300,9 @@ class SettingsController:
         self._listed_models.pop(connection_id, None)
         if ref is None:
             return "none"
+        if any(item.credential_ref == ref for item in providers.items):
+            # F-2: another connection still references this credential. Keep it.
+            return "kept_shared"
         try:
             self._credentials.delete(ref)
         except CredentialError:

@@ -460,3 +460,106 @@ def test_a_model_from_an_earlier_list_is_refused_after_a_new_key(
     ctl.save_api_key(OPENAI, KEY)
     with pytest.raises(SetupError, match="Test the connection"):
         ctl.choose_model(OPENAI, "gpt-listed")
+
+
+# -- F-2: a credential shared by two connections is kept while another uses it --
+
+SHARED_REF = "cred_" + "8" * 32
+SECOND = "openai-second"
+SHARED_KEY = "sk-SHARED-" + "s" * 30
+
+
+def _shared_pair(
+    tmp_path: Path, store: InMemoryCredentialStore | None = None
+) -> tuple[SettingsController, InMemoryCredentialStore, Path]:
+    """Two OpenAI connections that reference one credential (hand-edited config)."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "items": [
+                        {
+                            "id": OPENAI,
+                            "kind": "openai",
+                            "label": "First",
+                            "credential_ref": SHARED_REF,
+                            "priority": 0,
+                            "models": [],
+                        },
+                        {
+                            "id": SECOND,
+                            "kind": "openai",
+                            "label": "Second",
+                            "credential_ref": SHARED_REF,
+                            "priority": 1,
+                            "models": [],
+                        },
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    backing = store if store is not None else InMemoryCredentialStore()
+    backing.store(SHARED_REF, SHARED_KEY)
+    return SettingsController(path, CredentialService(backing)), backing, path
+
+
+@pytest.mark.parametrize(("removed", "kept"), [(OPENAI, SECOND), (SECOND, OPENAI)])
+def test_removing_either_connection_keeps_the_credential_for_the_other(
+    tmp_path: Path, removed: str, kept: str
+) -> None:
+    ctl, store, _path = _shared_pair(tmp_path)
+
+    assert ctl.remove_provider(removed) == "kept_shared"
+
+    assert ctl.connection_for(removed) is None
+    remaining = ctl.connection_for(kept)
+    assert remaining is not None and remaining.credential_ref == SHARED_REF
+    assert store.load(SHARED_REF) == SHARED_KEY  # the other connection's key survives
+    assert CredentialService(store).preflight(SHARED_REF) == SHARED_KEY
+
+
+def test_removing_the_last_connection_using_the_credential_deletes_it(tmp_path: Path) -> None:
+    ctl, store, path = _shared_pair(tmp_path)
+    assert ctl.remove_provider(OPENAI) == "kept_shared"
+
+    assert ctl.remove_provider(SECOND) == "deleted"
+
+    assert SHARED_REF not in store.list_refs()
+    assert _file(path)["providers"]["items"] == []
+
+
+def test_a_failed_final_delete_is_reported_for_a_shared_credential(tmp_path: Path) -> None:
+    store = _FailingDelete()
+    ctl, _backing, _path = _shared_pair(tmp_path, store)
+    assert ctl.remove_provider(OPENAI) == "kept_shared"
+    assert store.attempts == []  # no delete while another connection still uses it
+
+    assert ctl.remove_provider(SECOND) == "delete_failed"
+    assert store.attempts == [SHARED_REF]
+
+
+def test_shared_removal_config_save_failure_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctl, store, path = _shared_pair(tmp_path)
+    before = path.read_bytes()
+
+    def refuse(*_: object, **__: object) -> None:
+        raise ConfigError("disk full")
+
+    monkeypatch.setattr(sc, "save_provider_items", refuse)
+    with pytest.raises(SetupError):
+        ctl.remove_provider(OPENAI)
+
+    assert path.read_bytes() == before
+    assert store.load(SHARED_REF) == SHARED_KEY
+
+
+def test_removal_message_for_a_kept_shared_credential_does_not_claim_deletion() -> None:
+    message = removal_message("First", "kept_shared")
+    assert "was removed" in message
+    assert "kept" in message and "another connection" in message
+    assert "deleted" not in message and "could not be deleted" not in message
