@@ -382,3 +382,34 @@ Automated in `tests/unit/test_architecture_consistency.py`:
 | C12 | Final decisions A1-16…A1-20 and A1-06 are APPROVED | Verified by test (added this round) |
 | C13 | OpenRouter `allow_fallbacks` is recorded as verified in §3.1 | Verified by test (added this round) |
 | C14 | Implementation plan exists and states that no implementation has started | Verified by test (added this round) |
+| C15 | Usage monitor document exists, is PROPOSED, states the three data states and the no-combined-percentage rule | Verified by test (documentation check only; no usage code) |
+
+---
+
+## 11. Provider Usage & Quota Monitor (PROPOSED)
+
+Full design, provider availability matrix and sources: [USAGE-QUOTA-MONITOR.md](USAGE-QUOTA-MONITOR.md).
+**Not approved. Not implemented.**
+
+- **Three data states.** Every value is VERIFIED (provider usage or quota source), ESTIMATED (Skydive's
+  recorded calls plus a stated assumption), or UNAVAILABLE. ESTIMATED is never shown as verified quota.
+- **No combined percentage.** Requests, tokens, spend, balance and rate-limit headroom are separate metrics.
+  Rings are per metric.
+- **Thresholds (proposed defaults):** 70 % normal, 80 % warning, 90 % critical, 100 % exhausted. These
+  apply only to VERIFIED metrics with a VERIFIED denominator. They never change routing on their own.
+- **Provider availability (summary, from primary sources read on 2026-12-30):**
+
+  | Provider | Verified | Estimated only | Unavailable |
+  |---|---|---|---|
+  | OpenRouter | Per-key spend and cap (`GET /api/v1/key`), free-model daily count | Requests and tokens | Account balance without a management key |
+  | OpenAI | Per-response rate-limit headroom (headers). Spend and tokens only with an Admin key | Requests and tokens (normal key) | Remaining balance; spend with a normal key |
+  | Groq | Requests per day and tokens per minute headroom (headers) | Requests and tokens | Daily token cap; spend and balance |
+  | Gemini | None through the API | Requests and tokens | Remaining quota, spend, tier, headroom |
+
+- **Model lists are not billing sources.** No model-list response is used for price or quota.
+- **UI placement:** orb (compact indicator, active connection only, M5); settings dashboard (per metric,
+  with state, source and time); switch dialog (usage and billing class of each alternative, user approval).
+- **Sprint placement:** WI-12 to WI-19 in the [plan](IMPLEMENTATION-PLAN-A1.md#13-usage--quota-monitor-work-items-proposed).
+  Each provider read depends on its adapter and must be re-verified at that sprint's start.
+- **Owner decisions:** see the usage document §11 (admin and management keys, thresholds, storage format,
+  Gemini Cloud Monitoring, paid-candidate prompts under D7).

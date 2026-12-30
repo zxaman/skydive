@@ -260,3 +260,28 @@ def test_project_status_has_the_2026_12_30_amendment_entry() -> None:
     assert "- **2026-12-30** — Phase 3 **Amendment A1 finalised" in text
     assert "2026-12-19** — Phase 3 **architecture amendment A1" not in text
     assert "**Updated:** 2026-12-30" in text
+
+
+# --- Provider Usage & Quota Monitor (PROPOSED, C15) -------------------------------
+
+USAGE_MONITOR = S0_DIR / "USAGE-QUOTA-MONITOR.md"
+
+
+def test_usage_monitor_is_proposed_and_states_the_data_states() -> None:
+    # C15: the design is marked PROPOSED and keeps the three data states and the
+    # no-combined-percentage rule. Thresholds are listed as the proposed defaults.
+    text = _read(USAGE_MONITOR)
+    assert "PROPOSED" in text
+    assert "Not approved" in text or "not approved" in text
+    for state in ("VERIFIED", "ESTIMATED", "UNAVAILABLE"):
+        assert state in text, state
+    assert "Never combine" in text or "never combine" in text.lower()
+    for threshold in ("70", "80", "90", "100"):
+        assert threshold in text, threshold
+
+
+def test_usage_monitor_is_linked_from_the_plan_and_amendment() -> None:
+    assert "USAGE-QUOTA-MONITOR.md" in _read(AMENDMENT)
+    plan = S0_DIR / "IMPLEMENTATION-PLAN-A1.md"
+    assert "USAGE-QUOTA-MONITOR.md" in _read(plan)
+    assert "## 13. Usage & Quota Monitor work items (proposed)" in _read(plan)

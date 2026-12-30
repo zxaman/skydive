@@ -641,11 +641,33 @@ Results are recorded in the PR for each step, separately from agent results.
 
 ---
 
+## 13. Usage & Quota Monitor work items (proposed)
+
+Design and provider matrix: [USAGE-QUOTA-MONITOR.md](USAGE-QUOTA-MONITOR.md). **Proposed, not approved.**
+No work item below starts before owner approval. Each provider read must be re-verified at its sprint.
+
+| WI | Scope | Sprint | Depends on | Acceptance (measurable) |
+|---|---|---|---|---|
+| WI-12 | Local usage records (`call_kind`, `outcome`, token fields as reported, no content) and the three-state model (VERIFIED / ESTIMATED / UNAVAILABLE) | S2 | Transport metadata | Records contain no prompt or response text (test: fixture with a sentinel prompt string absent from the stored file). Missing tokens are stored as missing, never 0 |
+| WI-13 | Rate-limit header capture (fixed header set, case-insensitive, strict parsing) for OpenAI and Groq | S2 capture, S3 display | S2 transport, OpenAI adapter | Known headers parsed into the right window; unknown or malformed values → UNAVAILABLE; both remaining and limit required before a percentage is shown |
+| WI-14 | OpenRouter per-key read (`GET /api/v1/key`), user-initiated refresh, only for the connection's own key | S4 | OpenRouter adapter | Mock contract test per field in USAGE §3.1; 403 or missing `limit` → UNAVAILABLE for the cap, never a percentage |
+| WI-15 | Threshold engine (70/80/90/100) over VERIFIED metrics with VERIFIED denominators only | S4 | WI-12 to WI-14 | Table test: ESTIMATED and UNAVAILABLE never trigger; thresholds strictly increasing; values outside 50–100 rejected |
+| WI-16 | Settings usage dashboard: per-metric rings, state badge, source, last-updated time, reason for unavailable | S4 | WI-12 to WI-15 | No ring combines metrics (test: one ring per metric key). ESTIMATED values never labelled "remaining quota" (string test) |
+| WI-17 | Optional admin or management key for OpenAI spend or OpenRouter balance | Later, after approval | Owner decision (USAGE §11.2) | Off by default; admin key never used for model calls (test); separate Credential Manager entry |
+| WI-18 | Model-switching dialog with usage and billing class for alternatives; explicit user approval | S5 | S4 candidates, S5 failover engine | No default continuation (test: dialog returns no selection → no request sent). `outcome_unknown` shows only stop and wait |
+| WI-19 | Orb compact indicator for the active connection | M5 | WI-15 | Shows "usage unavailable" when no VERIFIED metric exists (test) |
+
+**Not in Phase 3 MVP unless approved:** Gemini usage (no API path, UNAVAILABLE), Cloud Monitoring, OpenAI
+Costs API.
+
+---
+
 ## 12. Approval requested
 
 Please approve, or amend, in writing:
 
 - The work items WI-1 to WI-11 and their sprint placement (§3).
+- The usage monitor work items WI-12 to WI-19 (§13), or defer them to a later sprint.
 - The two proposed sub-steps S1.1 and S1.2.
 - The answers to §11 items 1 to 5. Item 1 blocks S4.
 
