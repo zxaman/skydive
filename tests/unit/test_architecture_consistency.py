@@ -213,9 +213,41 @@ def test_register_rows_all_have_a_valid_status() -> None:
 
 def test_register_records_the_owner_approvals() -> None:
     by_id = {row[0]: row for row in _register_rows()}
-    for approved in ("A1-01", "A1-05", "A1-07", "A1-09", "A1-10", "A1-12", "A1-13"):
-        assert "APPROVED" in by_id[approved][3], approved
+    approved = (
+        "A1-01", "A1-05", "A1-06", "A1-07", "A1-09", "A1-10", "A1-12", "A1-13",
+        "A1-16", "A1-17", "A1-18", "A1-19", "A1-20",
+    )  # fmt: skip
+    for item in approved:
+        assert "APPROVED" in by_id[item][3], item
     assert "PROVISIONAL" in by_id["A1-11"][3]
+
+
+def test_final_decisions_are_recorded_not_pending() -> None:
+    # C12: no decision row may still say "clarified" or "pending confirmation".
+    for row in _register_rows():
+        assert "CLARIFIED" not in row[3], row
+    text = _flat(AMENDMENT)
+    assert "pending confirmation" not in text
+    assert "NEEDS OWNER APPROVAL" not in text
+
+
+def test_openrouter_fallback_field_is_recorded_as_verified() -> None:
+    # C13: A1-18 rests on an official-page fact; the amendment must record it.
+    text = _flat(AMENDMENT)
+    assert "provider.allow_fallbacks" in text
+    assert "provider-selection" in text
+
+
+def test_implementation_plan_exists_and_is_plan_only() -> None:
+    # C14: the plan exists, covers all work items, and states nothing is implemented.
+    plan = S0_DIR / "IMPLEMENTATION-PLAN-A1.md"
+    text = _read(plan)
+    assert "PLAN ONLY" in text
+    assert "No implementation code has been written" in text
+    for item in range(1, 12):
+        assert f"### WI-{item} " in text, f"WI-{item} missing from the plan"
+    for sub_step in ("S1.1", "S1.2"):
+        assert sub_step in text
 
 
 def test_provisional_circuit_values_are_not_marked_approved() -> None:

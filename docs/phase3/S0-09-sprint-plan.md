@@ -89,4 +89,4 @@ hotkey/settings-persistence UI beyond provider configuration · changes to
 - Config, primary selection, priority order and the failover setting may be implemented before S4 (A1-09). Their migration is in A1 §7.
 - The failover engine stays in **S5** (A1-09).
 - Gemini is S3, Groq and OpenRouter are S4. A provider is **supported** only after its adapter contract tests pass and an owner-run live check on Windows.
-- Confirmation items before the config step: A1 §9.
+- Implementation steps S1.1 and S1.2 are described in [IMPLEMENTATION-PLAN-A1](IMPLEMENTATION-PLAN-A1.md). They need the owner's approval before any code is written.
