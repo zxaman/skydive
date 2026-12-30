@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pc_agent.config.settings import provider_list_override_vars
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig, primary_connection
 from pc_agent.providers.setup import ConnectionTestResult, SetupError
 from pc_agent.ui.activity_state import (
@@ -44,7 +45,7 @@ from pc_agent.ui.provider_rows import (
     find_spec,
     quarantined_connection,
 )
-from pc_agent.ui.settings_controller import SettingsController
+from pc_agent.ui.settings_controller import SettingsController, provider_list_locked_message
 
 __all__ = ["SettingsDialog"]
 
@@ -192,12 +193,18 @@ class SettingsDialog(QDialog):
         footer.addStretch(1)
         footer.addWidget(self._close)
 
+        self._env_notice = QLabel("")
+        self._env_notice.setObjectName("providerEnvNotice")
+        self._env_notice.setWordWrap(True)
+        self._env_notice.setVisible(False)
         root = QVBoxLayout(self)
+        root.addWidget(self._env_notice)  # the lock notice sits above the providers
         root.addLayout(body, 1)
         root.addLayout(footer)
 
         self._refresh_list()
         self._refresh_details()
+        self._apply_lock()
 
     # -- helpers -------------------------------------------------------------
 
@@ -250,6 +257,42 @@ class SettingsDialog(QDialog):
         ):
             widget.setEnabled(not busy)
         self._list.setEnabled(not busy)
+        self._apply_lock()
+
+    # -- environment lock (F2) -----------------------------------------------
+
+    def _write_widgets(self) -> tuple[QWidget, ...]:
+        return (
+            self._add,
+            self._key_input,
+            self._key_save,
+            self._key_replace,
+            self._model,
+            self._custom,
+            self._save_model,
+            self._make_primary,
+            self._remove,
+        )
+
+    def _apply_lock(self) -> None:
+        """While the environment sets the provider list, show why and disable every write.
+
+        Connection tests stay available: they send nothing to the settings file.
+        """
+        names = provider_list_override_vars()
+        self._env_notice.setText(provider_list_locked_message(names) if names else "")
+        self._env_notice.setVisible(bool(names))
+        if names:
+            for widget in self._write_widgets():
+                widget.setEnabled(False)
+
+    def _refuse_if_locked(self) -> bool:
+        """Show the lock message and return True when writes are refused."""
+        names = provider_list_override_vars()
+        if not names:
+            return False
+        self._show_message(provider_list_locked_message(names))
+        return True
 
     def _emit(self, status: ActivityStatus) -> None:
         self.provider_status_changed.emit(status)
@@ -286,6 +329,10 @@ class SettingsDialog(QDialog):
     # -- details -------------------------------------------------------------
 
     def _refresh_details(self) -> None:
+        self._render_details()
+        self._apply_lock()
+
+    def _render_details(self) -> None:
         if self._selected_kind is None or not self._config_readable():
             return
         spec = find_spec(self._selected_kind)
@@ -412,7 +459,7 @@ class SettingsDialog(QDialog):
     # -- handlers ------------------------------------------------------------
 
     def _on_add_provider(self) -> None:
-        if self._selected_kind is None:
+        if self._refuse_if_locked() or self._selected_kind is None:
             return
         try:
             self._controller.add_provider(self._selected_kind)
@@ -425,6 +472,8 @@ class SettingsDialog(QDialog):
         self._show_message("Provider added. Paste its API key to continue.")
 
     def _on_replace_key(self) -> None:
+        if self._refuse_if_locked():
+            return
         self._key_mode = True
         self._key_input.setVisible(True)
         self._key_save.setVisible(True)
@@ -432,6 +481,8 @@ class SettingsDialog(QDialog):
         self._key_status.setText("Paste the new API key. The old key is replaced.")
 
     def _on_save_key(self) -> None:
+        if self._refuse_if_locked():
+            return
         conn = self._connection()
         if conn is None:
             return
@@ -489,6 +540,8 @@ class SettingsDialog(QDialog):
         self._refresh_list()
 
     def _on_save_model(self) -> None:
+        if self._refuse_if_locked():
+            return
         conn = self._connection()
         if conn is None:
             return
@@ -503,6 +556,8 @@ class SettingsDialog(QDialog):
         self._refresh_details()
 
     def _on_set_primary(self) -> None:
+        if self._refuse_if_locked():
+            return
         conn = self._connection()
         if conn is None:
             return
@@ -516,6 +571,8 @@ class SettingsDialog(QDialog):
         self._refresh_details()
 
     def _on_remove(self) -> None:
+        if self._refuse_if_locked():
+            return
         conn = self._connection()
         if conn is None:
             return

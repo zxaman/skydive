@@ -265,6 +265,45 @@ class AppConfig(BaseSettings):
         return target
 
 
+def _top_level_providers_sets_items(value: str) -> bool:
+    """True when a ``PC_AGENT_PROVIDERS`` JSON value would replace the connection list.
+
+    Only the presence of an ``items`` key matters. The value is never returned.
+    Anything that cannot be read as a JSON object counts as controlling, so
+    the list is never edited while it might be overridden.
+    """
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return True
+    if not isinstance(parsed, dict):
+        return True
+    return any(str(key).lower() == "items" for key in parsed)
+
+
+def provider_list_override_vars(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Names of the environment variables that set the provider connection list.
+
+    Detected: ``PC_AGENT_PROVIDERS__ITEMS`` (including indexed forms such as
+    ``PC_AGENT_PROVIDERS__ITEMS__0__LABEL``), and ``PC_AGENT_PROVIDERS`` when its
+    JSON contains ``items``. Matching ignores case, as pydantic-settings does.
+    Other ``PC_AGENT_PROVIDERS__*`` variables, for example ``__SELECTION__MODE``,
+    do not count. Only names are returned, never values.
+    """
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    names: list[str] = []
+    for name, value in env.items():
+        upper = name.upper()
+        if upper == "PC_AGENT_PROVIDERS":
+            if _top_level_providers_sets_items(value):
+                names.append(name)
+        elif upper == "PC_AGENT_PROVIDERS__ITEMS" or upper.startswith(
+            "PC_AGENT_PROVIDERS__ITEMS__"
+        ):
+            names.append(name)
+    return tuple(sorted(names))
+
+
 def _validate_providers_section(section: Mapping[str, Any]) -> None:
     ProvidersConfig.model_validate(dict(section))
 
@@ -287,6 +326,14 @@ def save_provider_items(items: Sequence[ConnectionConfig], path: Path | None = N
             newer schema version, or the result would be invalid. The file is
             left unchanged.
     """
+    overrides = provider_list_override_vars()
+    if overrides:
+        # The list is set by the environment for this session. Writing it would
+        # copy environment-supplied data into the file (F2). Nothing is written.
+        raise ConfigError(
+            f"the provider list is set by environment variable {', '.join(overrides)}; "
+            "the file was not changed"
+        )
     target = path if path is not None else config_file_path()
     try:
         original = target.read_bytes()

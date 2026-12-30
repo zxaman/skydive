@@ -13,7 +13,12 @@ import contextlib
 import json
 from pathlib import Path
 
-from pc_agent.config.settings import AppConfig, config_file_path, save_provider_items
+from pc_agent.config.settings import (
+    AppConfig,
+    config_file_path,
+    provider_list_override_vars,
+    save_provider_items,
+)
 from pc_agent.errors import ConfigError
 from pc_agent.providers.catalog import CATALOG, ProviderSpec
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
@@ -39,6 +44,18 @@ __all__ = ["SettingsController"]
 _UNREADABLE = SetupError(
     "The configuration file could not be read. Provider settings are read-only until it is fixed."
 )
+
+
+def provider_list_locked_message(names: tuple[str, ...]) -> str:
+    """Fixed text shown while the environment controls the provider list (F2).
+
+    It names the variables but never shows their values.
+    """
+    return (
+        f"Provider settings are controlled by environment variable {', '.join(names)} "
+        "for this session. They are read-only here, and nothing is saved to the "
+        "settings file while it is set."
+    )
 
 
 def _file_is_json_object(path: Path) -> bool:
@@ -101,6 +118,15 @@ class SettingsController:
         except (ConfigError, OSError):
             raise SetupError("The configuration could not be saved. Nothing was changed.") from None
 
+    def provider_list_locked(self) -> tuple[str, ...]:
+        """Environment variables that control the provider list. Empty when none."""
+        return provider_list_override_vars()
+
+    def _refuse_if_locked(self) -> None:
+        names = provider_list_override_vars()
+        if names:
+            raise SetupError(provider_list_locked_message(names))
+
     def connection_for(self, connection_id: str) -> ConnectionConfig | None:
         return next((c for c in self.load().items if c.id == connection_id), None)
 
@@ -108,6 +134,7 @@ class SettingsController:
 
     def add_provider(self, kind: str) -> str:
         """Add a provider with an adapter. Returns its connection id."""
+        self._refuse_if_locked()
         providers = add_provider(self.load(), kind)
         self._persist(providers)
         return next(c.id for c in providers.items if c.kind == kind)
@@ -123,6 +150,7 @@ class SettingsController:
         new key is written, the previous secret is written back under the same
         ref. The secret is held only in this call and is never logged or shown.
         """
+        self._refuse_if_locked()
         providers = self.load()
         before = next((c for c in providers.items if c.id == connection_id), None)
         if before is None:
@@ -188,13 +216,16 @@ class SettingsController:
         return True
 
     def set_primary(self, connection_id: str) -> None:
+        self._refuse_if_locked()
         self._persist(set_primary(self.load(), connection_id))
 
     def choose_model(self, connection_id: str, model_id: str) -> None:
+        self._refuse_if_locked()
         self._persist(select_model(self.load(), connection_id, model_id))
 
     def remove_provider(self, connection_id: str) -> None:
         """Remove the provider. The config is saved first, then its key is deleted."""
+        self._refuse_if_locked()
         providers, ref = remove_provider(self.load(), connection_id)
         self._persist(providers)
         if ref is not None:
