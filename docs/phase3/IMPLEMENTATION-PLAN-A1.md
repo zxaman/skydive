@@ -23,6 +23,36 @@ Constraints that apply to every work item:
 
 ---
 
+## 0. Product requirement traceability (checked 2026-12-30)
+
+Each product requirement from the owner's instructions, and where this plan or the governing documents keep it.
+"Gap" means the requirement is not yet in the plan or roadmap text, or needs an owner decision.
+
+| # | Requirement | Where it is kept | Phase | Status |
+|---|---|---|---|---|
+| R1 | Fully local Windows desktop application | Plan constraints; ADR-008 D1, D2; A1 §1 | Phase 3 onward | Preserved |
+| R2 | User-owned provider API keys, sent directly from the PC | Plan constraints; A1-13; WI-9 key destination; ADR-008 D2 | Phase 3 | Preserved |
+| R3 | No mandatory Skydive backend, account or cloud database | Plan constraints; ADR-008 D1; rollback §7 (local files only); usage design §2 (local records) | All phases | Preserved. Usage records are local (WI-12) |
+| R4 | Text input | Current app and README vision ("text or voice") | Phase 3 onward | Preserved |
+| R5 | Multilingual voice input (README vision: English, Hindi, Hinglish) | README line 9. Phase 8 lists STT (Faster-Whisper) | Phase 8 | **Gap.** The microphone stays disabled (§10). Multilingual speech is not in Phase 3. Any audio or speech dependency needs separate approval (Q-A) |
+| R6 | Push-to-Talk voice input | **Not in the repository before this round.** Phase 8 names VAD and wake word, not Push-to-Talk | Phase 8 (proposed) | **Gap.** Owner decision Q-A |
+| R7 | Written AI responses only | Phase 3 has no speech output in plan scope (§10). Phase 8 roadmap includes TTS | Phase 3: written only | **Partly preserved.** Phase 8 TTS conflicts with "written only" unless the owner says otherwise (Q-A) |
+| R8 | Screen observation | Roadmap Phase 6 (visual intelligence); ADR-008 D9 (screen capture is a future local component) | Phase 6 | Preserved as later scope. Not in Phase 3 |
+| R9 | Mouse and keyboard interaction | Roadmap Phase 5; ADR-008 D9 | Phase 5 | Preserved as later scope. Not in Phase 3 |
+| R10 | Task execution | Roadmap Phase 5 and Phase 9; ADR-008 D10 (Phase 3 is request continuity only, S0-07) | Phases 4, 5, 9 | Preserved. Phase 3 never executes desktop tasks |
+| R11 | Verification of results | Roadmap Phase 6 (verification); Phase 9 (observation, retries) | Phases 6, 9 | Preserved as later scope |
+| R12 | Application and browser interaction | Roadmap Phase 7 | Phase 7 | Preserved as later scope |
+| R13 | Error handling and recovery for tasks | Roadmap Phase 9 (retries, cancellation). Phase 3 request-level recovery: S0-03, S0-07 | Phases 3, 9 | Preserved. Request-level only in Phase 3 |
+| R14 | Permission and security boundaries | ADR-008 D9; roadmap Phase 10; S0-05; S0-06 | Phase 3 (transport, credentials); Phase 10 (desktop) | Preserved |
+| R15 | Explicit permission before any model or provider switch | ADR-008 D7 as accepted (no silent paid fallback). **D7 proposal** and A1-21 (confirmation for every switch) | Phase 3 (S4 and S5) | **Pending owner decision** (OD-01, OD-07). The accepted D7 currently blocks paid candidates, and §6.3 automatic advance is under review |
+| R16 | No automatic retry or switching after `outcome_unknown` | A1 §6.3 and FO-4; S0-03 §5; S0-07 §3; ADR-008 D7 (accepted text); D7 proposal item 7; AC-8.4 | Phase 3 | Preserved in every version of the text, including the proposal |
+
+**Open items from this check:** Q-A (Phase 8 scope: Push-to-Talk and multilingual input, and whether TTS and wake word
+are in or out for the first voice release) is listed in [OWNER-APPROVAL-PACKAGE](OWNER-APPROVAL-PACKAGE.md). It is not one
+of OD-01 to OD-18. Nothing in Phase 3 depends on it.
+
+---
+
 ## 1. Current code baseline (read in this round)
 
 | Area | Current state | Source |

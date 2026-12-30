@@ -61,7 +61,9 @@ def _register_rows() -> list[list[str]]:
 
 
 def test_adr_008_status_is_still_accepted() -> None:
-    assert "- **Status:** Accepted" in _read(ADR_008)
+    text = _read(ADR_008)
+    assert "- **Status:** Two separate items." in text
+    assert "D1\u2013D10 (the accepted architecture):** Accepted" in text
 
 
 def test_adr_008_decisions_d1_to_d10_are_all_present() -> None:
@@ -72,7 +74,7 @@ def test_adr_008_decisions_d1_to_d10_are_all_present() -> None:
 
 def test_adr_008_points_to_amendment_a1_without_changing_decisions() -> None:
     text = _flat(ADR_008)
-    assert "Amendment A1 was owner-reviewed on 2026-12-30" in text
+    assert "owner-reviewed on 2026-12-30" in text
     assert "docs/phase3/AMENDMENT-A1-multi-provider-failover.md" in text
 
 
@@ -311,12 +313,18 @@ def test_d7_proposal_keeps_outcome_unknown_halt_and_no_silent_switch() -> None:
     assert "The default action in the confirmation is **Stop**" in text
 
 
-def test_adr_008_status_is_recorded_with_pending_scope() -> None:
+def test_adr_008_status_separates_d1_to_d10_from_the_d7_proposal() -> None:
+    # Owner instruction (2026-12-30): do not infer approval from B2 when its scope is unverifiable.
     text = _read(ROOT / "docs" / "adr" / "ADR-008-cloud-first-multi-provider-llm-architecture.md")
-    status_line = next(line for line in text.splitlines() if line.startswith("- **Status:**"))
-    assert status_line.startswith("- **Status:** Accepted")
-    assert "scope is pending owner confirmation" in status_line
-    assert "D7 proposal" in status_line or "ADR-008-D7-amendment-proposal" in status_line
+    status_block = text.split("- **Date:**")[0]
+    assert "D1\u2013D10 (the accepted architecture)" in status_block
+    assert "not verifiable in this repository" in status_block
+    assert "is an unverified record" in status_block
+    assert "**not** used here as the basis for any approval" in status_block
+    assert "**D7 amendment:** **PROPOSED, NOT APPROVED.**" in status_block
+    assert "ADR-008-D7-amendment-proposal.md" in status_block
+    # The unverified B2 record is named, but it is not presented as the approval basis.
+    assert "B2" in status_block and "not** used here as the basis" in status_block
 
 
 def test_a1_21_is_pending_and_section_6_3_is_under_review() -> None:
@@ -339,3 +347,24 @@ def test_plan_points_to_the_d7_proposal_and_keeps_plan_only_status() -> None:
     plan = _read(S0_DIR / "IMPLEMENTATION-PLAN-A1.md")
     assert "PLAN ONLY" in plan
     assert "ADR-008-D7-amendment-proposal.md" in plan
+
+
+def test_plan_traceability_covers_every_product_requirement() -> None:
+    # Owner instruction (2026-12-30): confirm the plan preserves each product requirement.
+    plan = _read(S0_DIR / "IMPLEMENTATION-PLAN-A1.md")
+    assert "## 0. Product requirement traceability" in plan
+    for n in range(1, 17):
+        assert f"| R{n} |" in plan, f"R{n} missing from the plan traceability table"
+    for phrase in ("Push-to-Talk", "multilingual", "Written AI responses only", "outcome_unknown"):
+        assert phrase in plan, phrase
+
+
+def test_owner_package_has_complete_decision_table() -> None:
+    text = _read(OWNER_PACKAGE)
+    rows = [line for line in text.splitlines() if line.startswith("| **OD-")]
+    assert len(rows) == 18, len(rows)
+    for line in rows:
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        assert len(cells) == 7, (len(cells), line[:80])
+        assert all(cells[1:]), line[:80]
+    assert "| Q-A |" in text
