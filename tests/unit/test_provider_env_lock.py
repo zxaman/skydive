@@ -20,7 +20,7 @@ from pc_agent.config.settings import (
 from pc_agent.errors import ConfigError
 from pc_agent.providers.config import ConnectionConfig
 from pc_agent.providers.credentials import CredentialService, InMemoryCredentialStore
-from pc_agent.providers.setup import SetupError
+from pc_agent.providers.setup import ConnectionTestResult, SetupError
 from pc_agent.ui.settings_controller import SettingsController
 
 FILE_REF = "cred_" + "1" * 32
@@ -251,6 +251,12 @@ def test_normal_editing_is_unchanged_when_no_override_exists(
     assert ctl.provider_list_locked() == ()
     ctl.add_provider("openai")
     ctl.save_api_key("openai-default", KEY)
+    monkeypatch.setattr(
+        sc,
+        "run_connection_test",
+        lambda *_a, **_k: ConnectionTestResult(status="ok", message="ok", models=("gpt-x",)),
+    )
+    ctl.test_connection("openai-default")
     ctl.choose_model("openai-default", "gpt-x")
     ctl.set_primary("openai-default")
     saved = json.loads(path.read_text(encoding="utf-8"))["providers"]["items"]

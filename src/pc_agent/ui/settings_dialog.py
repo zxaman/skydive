@@ -45,11 +45,14 @@ from pc_agent.ui.provider_rows import (
     find_spec,
     quarantined_connection,
 )
-from pc_agent.ui.settings_controller import SettingsController, provider_list_locked_message
+from pc_agent.ui.settings_controller import (
+    SettingsController,
+    provider_list_locked_message,
+    removal_message,
+)
 
 __all__ = ["SettingsDialog"]
 
-_CUSTOM_MODEL_LABEL = "Custom model..."
 _PLACEHOLDER = "Test connection to load models"
 
 
@@ -142,11 +145,6 @@ class SettingsDialog(QDialog):
 
         self._model = QComboBox()
         self._model.setObjectName("modelSelect")
-        self._model.currentIndexChanged.connect(self._on_model_choice_changed)
-        self._custom = QLineEdit()
-        self._custom.setObjectName("customModelInput")
-        self._custom.setPlaceholderText("Model ID, for example gpt-4o-mini")
-        self._custom.setVisible(False)
         self._save_model = QPushButton("Save model")
         self._save_model.setObjectName("btnSaveModel")
         self._save_model.clicked.connect(self._on_save_model)
@@ -179,7 +177,6 @@ class SettingsDialog(QDialog):
         right.addWidget(self._test_status)
         right.addWidget(QLabel("Model"))
         right.addWidget(self._model)
-        right.addWidget(self._custom)
         right.addWidget(self._save_model)
         right.addWidget(self._make_primary)
         right.addWidget(self._remove)
@@ -268,7 +265,6 @@ class SettingsDialog(QDialog):
             self._key_save,
             self._key_replace,
             self._model,
-            self._custom,
             self._save_model,
             self._make_primary,
             self._remove,
@@ -397,6 +393,8 @@ class SettingsDialog(QDialog):
             "Nothing is sent to it, and its key is not shown."
         )
         self._set_configured_controls(visible=False)
+        self._remove.setVisible(True)
+        self._remove.setEnabled(True)
         self._add.setEnabled(False)
 
     def _set_configured_controls(self, *, visible: bool) -> None:
@@ -408,14 +406,10 @@ class SettingsDialog(QDialog):
             self._test,
             self._test_status,
             self._model,
-            self._custom,
             self._save_model,
             self._make_primary,
-            self._remove,
         ):
             widget.setVisible(visible)
-        if not visible:
-            self._custom.setVisible(False)
 
     def _fill_model_choices(self, conn: ConnectionConfig) -> None:
         models = [m.model_id for m in conn.models]
@@ -430,12 +424,9 @@ class SettingsDialog(QDialog):
             self._model.setEnabled(True)
             for model_id in models:
                 self._model.addItem(model_id)
-            self._model.addItem(_CUSTOM_MODEL_LABEL)
             if conn.selected_model:
                 self._model.setCurrentText(conn.selected_model)
         self._model.blockSignals(False)
-        self._custom.setVisible(False)
-        self._custom.clear()
 
     def _populate_models_from_test(self, models: tuple[str, ...], conn: ConnectionConfig) -> None:
         choices = sorted(set(models) | ({conn.selected_model} if conn.selected_model else set()))
@@ -448,13 +439,9 @@ class SettingsDialog(QDialog):
             self._model.setEnabled(True)
             for model_id in choices:
                 self._model.addItem(model_id)
-            self._model.addItem(_CUSTOM_MODEL_LABEL)
             if conn.selected_model:
                 self._model.setCurrentText(conn.selected_model)
         self._model.blockSignals(False)
-
-    def _on_model_choice_changed(self, _index: int) -> None:
-        self._custom.setVisible(self._model.currentText() == _CUSTOM_MODEL_LABEL)
 
     # -- handlers ------------------------------------------------------------
 
@@ -545,14 +532,13 @@ class SettingsDialog(QDialog):
         conn = self._connection()
         if conn is None:
             return
-        choice = self._model.currentText()
-        model_id = self._custom.text() if choice == _CUSTOM_MODEL_LABEL else choice
+        model_id = self._model.currentText().strip()
         try:
-            self._controller.choose_model(conn.id, model_id.strip())
+            self._controller.choose_model(conn.id, model_id)
         except SetupError as exc:
             self._show_message(str(exc))
             return
-        self._show_message(f"Model saved: {model_id.strip()}.")
+        self._show_message(f"Model saved: {model_id}.")
         self._refresh_details()
 
     def _on_set_primary(self) -> None:
@@ -573,7 +559,7 @@ class SettingsDialog(QDialog):
     def _on_remove(self) -> None:
         if self._refuse_if_locked():
             return
-        conn = self._connection()
+        conn = self._removable_connection()
         if conn is None:
             return
         label = conn.label or conn.kind
@@ -587,7 +573,7 @@ class SettingsDialog(QDialog):
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            self._controller.remove_provider(conn.id)
+            outcome = self._controller.remove_provider(conn.id)
         except SetupError as exc:
             self._show_message(str(exc))
             return
@@ -595,8 +581,17 @@ class SettingsDialog(QDialog):
         self._key_mode = False
         self._refresh_list()
         self._refresh_details()
-        self._show_message(f"{label} was removed.")
+        self._show_message(removal_message(label, outcome))
         self._emit(idle())
+
+    def _removable_connection(self) -> ConnectionConfig | None:
+        """The saved connection to remove. Catalogued or quarantined (F3)."""
+        if self._selected_kind is None:
+            return None
+        spec = find_spec(self._selected_kind)
+        if spec is not None:
+            return self._controller.connection_for(spec.default_connection_id)
+        return quarantined_connection(self._current_config().items, self._selected_kind)
 
     # -- closing -------------------------------------------------------------
 

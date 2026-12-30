@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 from pathlib import Path
+from typing import Literal
 
 from pc_agent.config.settings import (
     AppConfig,
@@ -20,7 +21,7 @@ from pc_agent.config.settings import (
     save_provider_items,
 )
 from pc_agent.errors import ConfigError
-from pc_agent.providers.catalog import CATALOG, ProviderSpec
+from pc_agent.providers.catalog import CATALOG, ProviderSpec, is_routable_kind
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
 from pc_agent.providers.credentials import (
     CredentialError,
@@ -38,7 +39,29 @@ from pc_agent.providers.setup import (
     store_api_key,
 )
 
-__all__ = ["SettingsController"]
+__all__ = ["RemovalOutcome", "SettingsController", "removal_message"]
+
+#: What happened to a removed connection's key (F3). Never reported as deleted
+#: unless the store accepted the delete.
+RemovalOutcome = Literal["none", "deleted", "delete_failed"]
+
+#: Shown when a choice is not one of the models the provider listed (F4).
+_MODEL_NOT_LISTED = (
+    "Choose a model from the list this provider returned. Test the connection to load that list."
+)
+
+
+def removal_message(label: str, outcome: RemovalOutcome) -> str:
+    """Honest result text for a removal. It never says a key was deleted if the delete failed."""
+    if outcome == "none":
+        return f"{label} was removed. No API key was saved for it."
+    if outcome == "deleted":
+        return f"{label} was removed. No API key for it remains in Windows Credential Manager."
+    return (
+        f"{label} was removed from your settings, but its API key could not be deleted from "
+        "Windows Credential Manager. The key may still be stored there. Remove it manually in "
+        "Credential Manager."
+    )
 
 
 _UNREADABLE = SetupError(
@@ -80,6 +103,9 @@ class SettingsController:
     def __init__(self, config_path: Path | None, credentials: CredentialService) -> None:
         self._config_path = config_path
         self._credentials = credentials
+        # Models the provider listed in a successful test this session (F4). In
+        # memory only: never written to the file, and cleared with the controller.
+        self._listed_models: dict[str, tuple[str, ...]] = {}
 
     @classmethod
     def for_environment(cls, config_path: Path | None = None) -> SettingsController:
@@ -118,6 +144,10 @@ class SettingsController:
         except (ConfigError, OSError):
             raise SetupError("The configuration could not be saved. Nothing was changed.") from None
 
+    def listed_models(self, connection_id: str) -> tuple[str, ...]:
+        """Models the provider listed in this session's last successful test."""
+        return self._listed_models.get(connection_id, ())
+
     def provider_list_locked(self) -> tuple[str, ...]:
         """Environment variables that control the provider list. Empty when none."""
         return provider_list_override_vars()
@@ -142,6 +172,8 @@ class SettingsController:
     def save_api_key(self, connection_id: str, secret: str) -> None:
         """Store the key and reference it from the connection.
 
+        A new key may see different models, so the session's model list is cleared.
+
         First save: if the configuration cannot be saved, the newly created
         credential is deleted, so no orphan key remains.
 
@@ -151,6 +183,7 @@ class SettingsController:
         ref. The secret is held only in this call and is never logged or shown.
         """
         self._refuse_if_locked()
+        self._listed_models.pop(connection_id, None)
         providers = self.load()
         before = next((c for c in providers.items if c.id == connection_id), None)
         if before is None:
@@ -189,6 +222,12 @@ class SettingsController:
                 "The configuration could not be saved. The previous API key is still in use."
             ) from None
 
+    def _best_effort_delete(self, ref: str) -> None:
+        # Used only by the first-save rollback (the new key is removed because the
+        # configuration was not saved). Removal reports its own outcome instead.
+        with contextlib.suppress(CredentialError):
+            self._credentials.delete(ref)
+
     def replace_api_key(self, connection_id: str, secret: str) -> None:
         """Same rule as first entry: validated, stored in place, ref unchanged."""
         self.save_api_key(connection_id, secret)
@@ -220,22 +259,40 @@ class SettingsController:
         self._persist(set_primary(self.load(), connection_id))
 
     def choose_model(self, connection_id: str, model_id: str) -> None:
+        """Save the model choice. Only a model the provider listed this session, or the
+        model already saved, can be chosen. Arbitrary IDs are refused (F4)."""
         self._refuse_if_locked()
-        self._persist(select_model(self.load(), connection_id, model_id))
+        providers = self.load()
+        conn = next((c for c in providers.items if c.id == connection_id), None)
+        if conn is None:
+            raise SetupError("unknown provider")
+        if not is_routable_kind(conn.kind):
+            raise SetupError("this provider is not available in this build")
+        cleaned = model_id.strip()
+        if cleaned != conn.selected_model and cleaned not in self._listed_models.get(
+            connection_id, ()
+        ):
+            raise SetupError(_MODEL_NOT_LISTED)
+        self._persist(select_model(providers, connection_id, cleaned))
 
-    def remove_provider(self, connection_id: str) -> None:
-        """Remove the provider. The config is saved first, then its key is deleted."""
+    def remove_provider(self, connection_id: str) -> RemovalOutcome:
+        """Remove a connection, catalogued or quarantined (F3).
+
+        The configuration is saved first; if that fails, no key is touched. Then the
+        key is deleted, and the outcome says whether the delete succeeded. A failed
+        delete is reported, never hidden.
+        """
         self._refuse_if_locked()
         providers, ref = remove_provider(self.load(), connection_id)
         self._persist(providers)
-        if ref is not None:
-            self._best_effort_delete(ref)
-
-    def _best_effort_delete(self, ref: str) -> None:
-        # The provider is already removed from configuration. If the key cannot
-        # be deleted it may remain in Credential Manager; nothing secret is shown.
-        with contextlib.suppress(CredentialError):
+        self._listed_models.pop(connection_id, None)
+        if ref is None:
+            return "none"
+        try:
             self._credentials.delete(ref)
+        except CredentialError:
+            return "delete_failed"
+        return "deleted"
 
     # -- connection test (network; call off the UI thread) ---------------------
 
@@ -243,4 +300,7 @@ class SettingsController:
         conn = self.connection_for(connection_id)
         if conn is None:
             raise KeyError(connection_id)
-        return run_connection_test(conn, self._credentials, model_id=conn.selected_model)
+        result = run_connection_test(conn, self._credentials, model_id=conn.selected_model)
+        if result.models and result.status in ("ok", "model_unavailable"):
+            self._listed_models[connection_id] = tuple(result.models)
+        return result

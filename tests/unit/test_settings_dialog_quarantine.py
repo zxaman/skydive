@@ -79,7 +79,18 @@ def test_selecting_the_quarantined_row_does_not_raise_and_disables_actions(
     assert widget._name.text() == "Claude work"
     assert "not available in this version" in widget._role.text()
     assert widget._add.isEnabled() is False
-    for control in (widget._key_input, widget._key_save, widget._test, widget._remove):
+    # F3: Remove is offered for the quarantined connection; every other action is hidden.
+    assert widget._remove.isHidden() is False
+    assert widget._remove.isEnabled() is True
+    for control in (
+        widget._key_input,
+        widget._key_save,
+        widget._key_replace,
+        widget._test,
+        widget._model,
+        widget._save_model,
+        widget._make_primary,
+    ):
         assert control.isHidden()
 
 
@@ -90,6 +101,10 @@ def test_quarantined_connection_has_no_action_target(dialog: tuple[SettingsDialo
     # Handlers return early when there is no connection, so Save and Test do nothing.
     widget._on_save_key()
     widget._on_test()
+    # Catalogue-bound actions have no target; only Remove resolves the saved entry.
+    widget._on_set_primary()
+    widget._on_save_model()
+    assert widget._removable_connection() is not None
 
 
 def test_showing_the_quarantined_row_does_not_change_the_file_or_credential_ref(
@@ -101,3 +116,57 @@ def test_showing_the_quarantined_row_does_not_change_the_file_or_credential_ref(
     widget._refresh_details()
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
     assert REF in path.read_text(encoding="utf-8")
+
+
+# -- F3: Remove a quarantined connection from the dialog ----------------------
+
+
+def test_remove_quarantined_connection_from_the_dialog_deletes_and_reports(
+    dialog: tuple[SettingsDialog, Path], qtbot: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    widget, path = dialog
+    widget._list.setCurrentRow(_row_index(widget, "anthropic"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    widget._on_remove()
+
+    saved = json.loads(path.read_text(encoding="utf-8"))["providers"]["items"]
+    assert saved == []  # the quarantined entry is removed from the file
+    assert "Claude work" not in [widget._list.item(i).text() for i in range(widget._list.count())]
+    assert "Claude work was removed" in widget._message.text()
+
+
+def test_remove_quarantined_failure_is_reported_not_as_deleted(
+    dialog: tuple[SettingsDialog, Path], qtbot: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from pc_agent.providers.errors import CredentialError
+
+    widget, _path = dialog
+    store = widget._controller._credentials.store  # the in-memory store used by the fixture
+
+    def refuse(_ref: str) -> None:
+        raise CredentialError("simulated failure")
+
+    monkeypatch.setattr(store, "delete", refuse)
+    widget._list.setCurrentRow(_row_index(widget, "anthropic"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    widget._on_remove()
+
+    text = widget._message.text()
+    assert "could not be deleted" in text
+    assert "was removed" in text
+    assert "No API key for it remains" not in text
+
+
+# -- F4: no Custom Model UI; the dropdown offers only listed models ------------
+
+
+def test_there_is_no_custom_model_input_or_label(dialog: tuple[SettingsDialog, Path]) -> None:
+    widget, _path = dialog
+    assert not hasattr(widget, "_custom")
+    assert widget.findChild(object, "customModelInput") is None
+    texts = [widget._model.itemText(i) for i in range(widget._model.count())]
+    assert not any("Custom" in text for text in texts)
