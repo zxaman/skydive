@@ -1,271 +1,381 @@
 # Amendment A1 — Multi-provider model management, priority and failover
 
-**Status: PROPOSED — pending owner approval.** Nothing in this document changes an
-Accepted decision. ADR-008 remains `Accepted` and its D1–D10 text is unchanged.
-Items marked **NEEDS OWNER APPROVAL** must not be implemented until the owner approves
-them. Items marked **Clarified** fill gaps without reversing an approved decision, and
-still need the owner's confirmation.
+**Status: owner-reviewed 2026-12-30. Decisions below are APPROVED unless marked otherwise.
+Implementation has NOT started and requires owner approval of the implementation plan (§8).**
+
+- Nothing in ADR-008 D1–D10 is changed. ADR-008 remains `Accepted`.
+- The approved S0 documents are updated only where this amendment is approved; their
+  headers still read as approved.
+- **PROVISIONAL** values are working defaults. They are not permanent until implementation
+  tests and documented rationale support them (A1-11).
+- **CLARIFIED** items fill a gap in approved wording. They are implementation details that
+  the owner must confirm before the implementation step that depends on them (§9).
 
 Related: [ADR-008](../adr/ADR-008-cloud-first-multi-provider-llm-architecture.md),
 [S0-01](S0-01-configuration-models.md), [S0-03](S0-03-selection-and-fallback.md),
-[S0-04](S0-04-free-only-billing-threat-model.md), [S0-09](S0-09-sprint-plan.md).
+[S0-04](S0-04-free-only-billing-threat-model.md), [S0-08](S0-08-api-normalization.md),
+[S0-09](S0-09-sprint-plan.md).
 
 Evidence labels: **[FACT]** = repository text or an official page read in this work.
 **[SEC]** = secondary source only, not checked against the provider's own documentation.
-**[REC]** = recommendation.
 
 ---
 
 ## 1. Scope
 
-This amendment covers:
+Covers: the Phase 3 provider set; the provider / connection / model separation; primary
+selection and a single priority order; the automatic failover setting; provider detection
+from a pasted key; config migration from M1/M2; sequencing.
 
-1. Adding a provider connection from a pasted key, including provider detection and validation.
-2. Multiple connections per provider, and models per connection.
-3. Primary selection and an editable priority order over any connection.
-4. A failover on/off switch, and the failover rules that apply to user-visible routing.
-5. Consistency fixes across the S0 documents.
-6. Where microphone capture belongs in the roadmap (section 9).
-
-It does **not** start M3 or any failover code. The failover engine stays in S5, as
-approved. It does not add a dependency, a backend, or a provider adapter.
+Does **not** cover: implementing any new adapter; the failover engine (S5); microphone
+capture (Phase 8); Ollama or any local LLM (ADR-008 D1 unchanged); any backend, account,
+or cloud service.
 
 ---
 
-## 2. Approved baseline the amendment builds on
+## 2. Provider status matrix
 
-| Area | Approved text | Where |
-|---|---|---|
-| Provider set | OpenAI, Gemini, Groq, OpenRouter; "all four ship in Phase 3" | ADR-008 D4 |
-| Custom endpoints | `openai-compat`, disabled until IP pinning is verified | ADR-008 D5, S0-05 §3 |
-| Selection | Mode A: user priority. Mode B: automatic. Both pass the same hard gates | ADR-008 D6, S0-03 §2–3 |
-| Billing | `free_only` default. Paid candidates removed before scoring. Failover to a higher-consent candidate is an abort | ADR-008 D7, S0-04 P3/P7 |
-| Failover | Failure table, budgets, halt on `outcome_unknown`, no prefix-resume | S0-03 §4–5 |
-| Continuity | Atomic commit, staged deltas never visible, byte-identical retry request | S0-07, S0-03 §5 |
-| Sprints | Selection modes S4. Failover engine S5. Groq/OpenRouter S4. Gemini S3 | S0-09 §3 |
-| Microphone | Future local component, Phases 5–8 | ADR-008 D9 |
+Three separate levels. A provider is **supported** only at level 3.
 
-**[FACT] Implementation state (this branch):** one adapter exists, OpenAI
-(`openai_adapter.py`). Gemini, Groq and OpenRouter have profiles or catalogue entries but
-no working adapter. Anthropic is not in D4 or the sprint plan. The catalogue lists
-Gemini, Groq and Anthropic as "not available"; it does not list OpenRouter.
+| Provider | In Phase 3 scope (D4, owner A1-01) | 1. Catalogue entry (code) | 2. Adapter implemented | 3. Tested and verified |
+|---|---|---|---|---|
+| OpenAI | Yes | Yes, available | **Yes** (`openai_adapter.py`, M1 `a4e634a`) | Offline mock tests only. **Not verified live.** |
+| Google Gemini | Yes | Yes, not available | No (S3) | No |
+| Groq | Yes | Yes, not available | No (S4) | No |
+| OpenRouter | Yes | **No** — add in implementation step | No (S4) | No |
+| Anthropic | **No — excluded from Phase 3 (A1-01)** | Yes, not available — **remove in implementation step** | No, not planned | — |
+| `openai-compat` (custom endpoint) | Gated by D5 | No | No | No |
+
+Registry profiles (`providers/registry.py`) for Groq and Gemini are **not** support. Only
+row 3 counts as supported. Anthropic is out of scope and needs separate owner approval
+before any adapter, catalogue entry or detection hint is added.
 
 ---
 
 ## 3. Decision register
 
-| ID | Requirement | Current position | Proposal | Status |
-|---|---|---|---|---|
-| A1-01 | Provider set | D4 lists OpenRouter, not Anthropic. Your earlier round listed Anthropic, not OpenRouter. | Owner chooses the Phase 3 set. This document assumes D4 (OpenAI, Gemini, Groq, OpenRouter). Anthropic would be a new adapter, a new allowed host, and a new sprint item. | **NEEDS OWNER APPROVAL** |
-| A1-02 | "All four ship in Phase 3" | Only OpenAI is implemented. | A provider is shown as **supported** only when its adapter exists and its contract tests pass. Others show as "not available yet". | Clarified |
-| A1-03 | Multiple connections per provider kind | S0-01 `items` allows any number of connections, each with its own id and credential ref. The M2 code allows one per kind. | Allow many connections per kind. Each has its own key, label and priority. | Clarified (code change needed) |
-| A1-04 | Any connection can be primary | D6 mode A orders by `connection.priority`, so any connection can be first. | Primary = the first **enabled** candidate in priority order. "Set as primary" moves that connection to the top. There is exactly one primary at a time. | Clarified |
-| A1-05 | `role` vs `priority` | S0-01 has `priority: int`. M2 added `role: primary/secondary` to `ConnectionConfig`. The two are not the same concept. | Remove `role` from the schema. Derive "primary" from `priority`. Migrate existing `role` values on load: primary → priority 0, others keep their order. | **NEEDS OWNER APPROVAL** (schema change) |
-| A1-06 | Editable priority order | Ordering is ascending `priority`, ties broken by model order, then `model_id`. | Keep this rule. The UI renumbers priorities to 0, 1, 2 … so ties do not occur in normal use. | Clarified |
-| A1-07 | Enable or disable failover | `FailoverConfig` has no on/off switch. | Add `FailoverConfig.enabled: bool`. **When disabled**, only the primary is attempted. A failure is shown, not forwarded to another connection. Every billing and capability gate still applies. **[REC] default `true`** — owner to choose. | **NEEDS OWNER APPROVAL** (schema change) |
-| A1-08 | Failover is part of routing, not a later feature | S0-03 §4 already defines it as the routing engine. | Keep it there. Implementation stays in **S5**. The UI toggle and priority editor ship in S4 with the selection pipeline. | Unchanged (timing) |
-| A1-09 | Move any failover work earlier than S5 | D6 is S4. The failover engine is S5. The planning decision deferred failover. | Do **not** move the engine. Minimal "single attempt, show error" behaviour needs no engine. | **NEEDS OWNER APPROVAL** if they want the engine earlier |
-| A1-10 | User cancellation | S0-03 §4 has no cancellation row. The code has no cancellation error class. | New row: **UserCancelled → abort**. No retry, no advance, no refutation, no circuit change. | Clarified (gap fill) — owner to confirm |
-| A1-11 | Circuit breaker values | S0-03 §3 says "N consecutive failures", "cooldown", "half-open". No values are given. | **[REC]** circuit opens after 3 consecutive transient failures on one connection. Cooldown 60 s, then one half-open probe. `AuthError` opens the circuit until the key is replaced, not on a timer. | **NEEDS OWNER APPROVAL** (numeric values; S0-09 §5 approved only the values it lists) |
-| A1-12 | Provider detection from a key | Not in any document. | Section 4. Prefixes are hints only. The user confirms the provider. | **NEEDS OWNER APPROVAL** (new behaviour) |
-| A1-13 | Keys are sent only to the chosen provider | Implied by D2 and S0-06. Not stated for trial validation. | **A key is never sent to a provider the user did not select.** No "try the other providers" loop. | Clarified — owner to confirm |
-| A1-14 | Status headers of S0-01…S0-08 and S0-10 | Headers say "Draft — awaiting approval". README and the B2 record say the S0 set is approved. S0-09 and ADR-008 match the B2 record. | Headers changed to "Approved (B2, 2026-12-29)" with a pointer to this amendment. | Clarified (documentation consistency) |
-| A1-15 | ADR-008 status in S0-09 row S0 | S0-09 table says ADR-008 is `Proposed`. ADR-008 is `Accepted`. | Corrected to `Accepted` in the sprint table. | Clarified (documentation) |
+Status values: **APPROVED** · **PROVISIONAL** · **CLARIFIED** (confirm before dependent
+step) · **APPLIED** (documentation correction made in this round).
+
+| ID | Topic | Owner decision / position | Status |
+|---|---|---|---|
+| A1-01 | Provider set | OpenAI, Gemini, Groq, OpenRouter. **Anthropic excluded** from current scope. | APPROVED |
+| A1-02 | "Supported" meaning | Catalogue presence is not support. Support = adapter + contract tests + verification. | APPROVED |
+| A1-03 | Multiple connections per provider | Yes. Multiple accounts/keys for the same provider. Each connection has its own key, label and priority. | APPROVED |
+| A1-04 | Any connection can be primary | Yes. "Set as primary" moves that connection/model to the highest priority. | APPROVED |
+| A1-05 | Remove `role` | Remove the `role: primary\|secondary` field. **`priority` is the single source of truth** for order. M2 configurations are migrated (§7). | APPROVED |
+| A1-06 | Editable priority order | Remaining eligible candidates follow the explicit priority order. Equal priorities are renumbered on save so none remain in normal use. Any residual tie is broken by connection `id` (ascending). | APPROVED; tie-break CLARIFIED |
+| A1-07 | Automatic failover setting | Explicit enable/disable. **Default: disabled.** | APPROVED |
+| A1-08 | Failover is part of routing | Yes, in the routing design (S0-03 §4). | APPROVED (unchanged) |
+| A1-09 | Engine timing | Failover **engine stays in S5**. Config, primary, priority UI and the setting may land earlier. | APPROVED |
+| A1-10 | User cancellation | Abort immediately. No retry, no candidate advance, no circuit-state change. | APPROVED — row added to S0-03 §4 |
+| A1-11 | Circuit breaker values | Three consecutive transient failures; 60 s cooldown; one half-open probe. | **PROVISIONAL** |
+| A1-11b | Authentication circuit | `AuthError` stays blocked until the credential is replaced or explicitly revalidated by the user. A timer never clears it. | APPROVED |
+| A1-12 | Provider detection | Best-effort only. Prefixes suggest; never decide. Uncertain → user selects. Validate only the selected provider. No network request just to identify a key. Never log or echo a key. | APPROVED |
+| A1-13 | Key destination | A user's API key is **never sent to a provider the user did not select**. | APPROVED |
+| A1-14 | Draft headers | S0-01…S0-08 and S0-10 headers corrected from Draft to Approved (B2). | APPLIED |
+| A1-15 | ADR-008 status in S0-09 | Corrected to `Accepted`. | APPLIED |
+| A1-16 | Multiple models per connection | Each connection can have several models with an explicit routing order. Schema detail in §5.2. | **CLARIFIED** |
+| A1-17 | Permanent invalid request vs context overflow | "Permanent invalid request" = `InvalidRequestError` that is not window-dependent → **surface, never advance**. `ContextTooLargeError` → advance **only** to a candidate with a larger known context window, otherwise surface. This aligns S0-03 and S0-08. | **CLARIFIED** |
+| A1-18 | OpenRouter provider-side fallback | Our failover is app-level. OpenRouter's server-side routing fallback is disabled per request, so each attempt uses exactly one candidate. S0-09 wording clarified. | **CLARIFIED** |
+| A1-19 | Failover disabled and retries | With failover disabled, the per-class **same-connection** retry rows (S0-03 §4) still apply. The setting only blocks advancing. | **CLARIFIED** |
+| A1-20 | Migration writes | Loading never writes. The first save writes the new format and keeps a one-time backup of the old file (§7). | **CLARIFIED** |
 
 ---
 
-## 4. Provider detection and validation (proposed)
+## 4. Provider detection (best-effort)
 
-**Principle:** detection is a *hint*. The user always confirms the provider. The key is
-validated only against the provider the user selected.
+### 4.1 Principles
 
-### 4.1 Steps
+- A prefix is a **suggestion**, not a decision. The user always confirms the provider.
+- No network request is made to identify a key. Network is used only after the user presses
+  **Validate**, and only against the selected provider.
+- A key is never sent to a provider the user did not select (A1-13).
+- The key is never logged, echoed or shown again after saving.
 
-1. **Local normalisation (no network).** Apply the existing rules: strip invisible edge
-   characters, reject interior whitespace, cap at 512 characters, reject control characters.
-2. **Prefix hints (no network).** Produce a list of candidate providers:
+### 4.2 Prefix hints
 
-   | Hint | Provider | Source |
-   |---|---|---|
-   | `sk-ant-` | Anthropic | [FACT] Anthropic docs confirm `sk-ant-` [official]; `api03` and `admin01` variants [SEC] |
-   | `sk-or-v1-` followed by 64 lowercase hex | OpenRouter | [FACT] OpenRouter authentication page |
-   | `sk-` (not `sk-ant-` or `sk-or-`) | OpenAI | [FACT] existing rule; the exclusions are the fix in this round |
-   | `gsk_` | Groq | [SEC] only. Not checked against Groq's own page. |
-   | `AIza` (legacy), `AQ.` (newer) | Gemini | [SEC] only. Google's page confirms auth keys but I could not confirm the literal prefix. |
+| Hint | Suggests | Verification status |
+|---|---|---|
+| `sk-` but not `sk-ant-` and not `sk-or-` | OpenAI | **[FACT]** existing rule; the exclusions are the M1/M2 fix (`4d3018d`) |
+| `sk-or-v1-` followed by 64 lowercase hex | OpenRouter | **[FACT]** OpenRouter authentication page: "`sk-or-v1-` followed by 64 lowercase hexadecimal characters" |
+| `sk-ant-` | Not a supported provider in this version | **[FACT]** Anthropic prefix on its own docs. No suggestion is offered. |
+| `gsk_` | Groq | **[SEC]** secondary sources only. Not confirmed on Groq's site. |
+| `AIza` (legacy) / `AQ.` (newer) | Gemini | **[SEC]** secondary sources only. Google's page confirms auth keys but not the literal prefixes. |
 
-3. **Decision.**
-   - Exactly one hint **and** that provider has a working adapter → show
-     "Detected: OpenAI. Is this correct?" The user confirms.
-   - Zero hints, several hints, or the hinted provider has no adapter → the user picks
-     the provider from the list. Nothing is auto-selected.
-4. **Validation.** Only after the user confirms and presses **Validate**, send one
-   read-only model-list request to the selected provider.
-   - Success → save the key to Credential Manager, store only the reference, show the
-     returned models in the dropdown.
-   - 401/403 (`AuthError`) → "This key was not accepted by <provider>. Check the key, or
-     choose a different provider." Nothing is saved.
+### 4.3 Decision rules
+
+1. Local normalisation only (existing rules: strip invisible edge characters, reject interior
+   whitespace or control characters, cap at 512 characters).
+2. Exactly one hint **and** that provider has an implemented adapter → show "Detected:
+   <provider>. Is this correct?" The user confirms or changes it.
+3. Zero hints, several hints, or a hint for an unsupported provider → the user picks from the
+   list. Nothing is auto-selected.
+4. Validate → one read-only model-list request to the selected provider.
+   - Accepted → save key to Credential Manager, store the reference, show models.
+   - Rejected (401/403) → "This key was not accepted by <provider>." Nothing is saved.
    - Network, rate-limit or provider error → safe message per S0-08 §6. Nothing is saved.
-5. **Save and display.** The key is never displayed again. The UI shows "Key saved" or
-   "Configured".
 
-### 4.2 Measurable acceptance criteria
+### 4.4 Acceptance criteria
 
-- **PD-1** For a fixture set of keys (synthetic, never real), each prefix hint yields
-  exactly the expected candidate list. Zero keys auto-select a provider when the list has
-  more than one entry or none.
-- **PD-2** Zero outbound network requests occur before the user presses Validate
-  (counted at the transport mock in tests).
-- **PD-3** A key is never sent to a provider other than the one selected. Test: a 401 from
-  the selected provider produces exactly one request in total.
-- **PD-4** No key, prefix or full hint string appears in UI text, logs or exceptions
-  (existing redaction tests extended to cover the new messages).
-- **PD-5** A key rejected by validation is not written to Credential Manager or to the
-  config file.
+- **PD-1** Each fixture hint yields the expected suggestion list (synthetic keys only). Zero
+  or multiple hints never auto-select.
+- **PD-2** Zero outbound requests before the user presses Validate (counted at the transport
+  mock).
+- **PD-3** A key is never sent to a provider other than the one selected. A 401 from the
+  selected provider causes exactly one request in total.
+- **PD-4** No key, prefix or hint string appears in UI text, logs or exception messages.
+- **PD-5** A rejected key is not written to Credential Manager or to the config file.
+- **PD-6** `sk-ant-` keys produce a "not a supported provider in this version" message, not a
+  provider suggestion.
 
 ---
 
 ## 5. Connections, models, primary and priority
 
+### 5.1 Concepts (kept separate)
+
 ```
-Provider (kind)  ──<  Connection (id, label, credential_ref, enabled, priority, billing_consent)
-                              └──  selected_model (one per connection in MVP)
-                                      └── Candidate = (connection, selected_model)
+Provider (kind: openai | gemini | groq | openrouter)      ← what the service is
+  └─ Connection (id, label, credential_ref, enabled,      ← one account / key
+                 priority, billing_consent, routing_models)
+       └─ Model (model_id, discovered from a successful test)   ← what the account can call
+Candidate = (connection, model in routing_models)         ← what routing orders
 ```
 
-- **Multiple connections per kind** are allowed (A1-03).
-- **Models:** the discovered list is stored per connection. Exactly one model is selected
-  per connection in the MVP (matching the M2 code). `ModelConfig` ordering inside a
-  connection is not used for routing in the MVP.
-- **Primary:** the first enabled candidate in priority order. Exactly one primary exists
-  whenever at least one connection is enabled. The primary is never a disabled or
-  billing-ineligible candidate.
-- **Priority order:** ascending `priority`, then model order inside the connection, then
-  `model_id`. This is a pure function of config (S0-03 §2).
+### 5.2 Schema (CLARIFIED, A1-16)
 
-### 5.1 Acceptance criteria
+- `ConnectionConfig.priority: int` — lower = earlier. Single source of truth for connection order.
+- `ConnectionConfig.routing_models: list[str]` — ordered models the user routes through this
+  connection. Replaces the M2 `selected_model: str | None`. The first entry is the connection's
+  primary model.
+- `ConnectionConfig.role` — **removed** (A1-05).
+- `ModelConfig` — discovered models. Stored, not ordered.
 
-- **PR-1** Given any set of enabled connections with distinct priorities, the primary is
-  the minimum priority. Property test over generated sets (S4).
-- **PR-2** "Set as primary" on any connection, including the second or third provider,
-  makes it the only primary after save. Round-trip test (S4).
+### 5.3 Ordering and primary
+
+- Candidate order: `connection.priority` ascending → position of the model in `routing_models`
+  → connection `id` ascending (deterministic residual tie-break, A1-06).
+- **Primary** = the first **enabled** candidate in that order. There is exactly one primary
+  whenever at least one enabled candidate exists.
+- **Set primary (connection C, model M):** C gets priority 0 and M moves to index 0 of its
+  `routing_models`. All other connections are renumbered 1…n, keeping their relative order.
+- Disabled connections are not ordered and never primary. They keep their priority value.
+- Ordering is a pure function of saved config. No runtime state changes it.
+
+### 5.4 Acceptance criteria
+
+- **PR-1** For any set of enabled connections, the primary is the minimum priority (property test).
+- **PR-2** "Set as primary" on the second or third provider makes it the only primary after save
+  (round-trip test).
 - **PR-3** Disabled connections are never primary and never appear in the failover list.
-- **PR-4** Priorities are renumbered without gaps. Re-running the same ordering gives the
-  same result on 100 consecutive runs (S0-03 §7 requirement, extended).
+- **PR-4** Ordering is stable over 100 consecutive evaluations of the same config.
+- **PR-5** Priorities after any save have no gaps and no duplicates among enabled connections.
 
 ---
 
-## 6. Failover (proposed clarifications to S0-03 §4)
+## 6. Automatic failover
 
-### 6.1 Toggle
+### 6.1 Setting
 
-- `failover.enabled = false`: attempt the primary once. On any failure, stop and show the
-  classified error. No advance, no retry-same unless the table in §4 says so for that
-  class.
-- `failover.enabled = true`: follow the table below. The billing and capability gates run
-  before every attempt in both states.
+- `FailoverConfig.enabled: bool = False` (A1-07). Stored in `providers.failover`.
+- **Until S5 exists, the setting is only stored.** The UI must say so, for example:
+  "Saved. Automatic failover takes effect when the failover engine is available." It must
+  not present failover as working.
 
-### 6.2 Table changes
+### 6.2 When disabled
 
-The S0-03 §4 table is unchanged except for this row, added:
+- Only the primary candidate is attempted.
+- Same-connection retries follow the S0-03 §4 rows (A1-19).
+- No candidate advance, no switch to another connection, model or provider.
+- The failure is shown with its classified reason.
+- If the primary's circuit is open, the request fails with "primary unavailable". It does not
+  use another candidate.
 
-| Classified outcome | Action | Refutes capability? |
+### 6.3 When enabled (after S5)
+
+Follows S0-03 §4, with these approved changes:
+
+| Outcome | Action | Source |
 |---|---|---|
-| `UserCancelled` (user pressed Stop/Cancel) | **abort** immediately. No retry, no advance, no circuit change, no refutation. | No |
+| `UserCancelled` (Stop/Cancel) | **Abort immediately.** No retry, advance or circuit change. | A1-10 |
+| `AuthError` (401/403) | Connection circuit stays open until credential replaced or revalidated. Advance to the next configured connection is allowed. | A1-11b |
+| `InvalidRequestError`, permanent (not window-dependent) | Surface. No advance. | A1-17 |
+| `ContextTooLargeError` | Advance only to a candidate with a larger known context window; otherwise surface. | A1-17 |
+| `outcome_unknown = True` | **Halt the whole logical request.** No retry, no advance. | S0-03 §5, S0-07 §3 (unchanged) |
+| `ContentFilterError`, `ModelUnavailableError`, `UnexpectedRedirectError`, billing `402`, paid-feature and credit-spend errors | No advance (unchanged). | S0-03 §4 |
 
-### 6.3 Circuit values (A1-11, REC)
+Billing and capability gates run before every attempt. Under `free_only`, paid or unknown
+candidates are excluded before ordering (S0-04 P3). A failover never raises the
+billing-consent level of a request (S0-04 P7).
 
-- Open after 3 consecutive transient failures (`ServerError`, `RateLimitError` after its
-  budget, `TimeoutError` with `outcome_unknown=False`) on one connection.
-- Cooldown 60 s, then a single half-open probe on the next request.
-- `AuthError` opens the circuit until the key is replaced. A timer never clears it.
+### 6.4 Circuit breaker (PROVISIONAL, A1-11)
 
-### 6.4 Exhaustion summary
+- Opens after **3 consecutive** transient failures on one connection (`ServerError`,
+  `RateLimitError` after its retry budget, `TimeoutError` with `outcome_unknown=False`).
+- Cooldown **60 s**, then one half-open probe on the next request.
+- `AuthError` is handled by §6.3 and is not a timer.
+- Rationale: none documented yet. The implementation tests must document why these values
+  work before they are treated as permanent.
 
-When all candidates fail, the result carries an attempt ledger:
-`(connection_label, kind, model_id, attempt, error_kind, http_status)`. It never contains
-prompt content, keys, or raw provider bodies.
+### 6.5 Exhaustion summary
 
-### 6.5 Acceptance criteria (verified in S5 unless noted)
+Each failed request returns an attempt ledger: `(connection_label, kind, model_id, attempt,
+error_kind, http_status)`. It never contains prompt content, keys, or raw provider bodies.
 
-- **FO-1** With `failover.enabled = false`, a failure on the primary produces exactly one
-  attempt. (Can be tested in S4 once the pipeline exists.)
-- **FO-2** For every row in the §4 table, the test asserts the action, and mutation of a
-  no-advance class to "advance" fails the matrix (S0-03 §7, unchanged).
+### 6.6 Acceptance criteria (verified in S5 unless noted)
+
+- **FO-1** `enabled = false`: a primary failure produces exactly one advance-free attempt
+  sequence. (Testable as soon as the pipeline exists, S4.)
+- **FO-2** Each row of the §6.3 table has a fixture asserting the action. Mutating a no-advance
+  class to "advance" fails the matrix.
 - **FO-3** A failover never reaches a candidate excluded by a billing or capability gate.
-  Mutation test: remove the consent filter → the paid-candidate test fails (S0-03 §7).
-- **FO-4** `outcome_unknown=True` halts the logical request: zero further requests across
-  all connections. Test: fake transport that times out after send; assert one physical
-  request in total.
-- **FO-5** Partial streamed output is never returned as a completed response
-  (S0-07 atomic commit).
-- **FO-6** Every attempt re-sends a byte-identical request built from committed context
-  (hash equality across attempts).
-- **FO-7** Logs and exhaustion summaries contain no prompt, key, or raw body. Redaction
-  test over the ledger.
+  Mutation: remove the consent filter → the paid-candidate test fails.
+- **FO-4** `outcome_unknown = True` produces exactly one physical request in total across all
+  connections.
+- **FO-5** Partial streamed output is never returned as a completed response (S0-07 atomic commit).
+- **FO-6** Every attempt sends a byte-identical request built from committed context.
+- **FO-7** Ledger and logs contain no prompt, key or raw body (redaction test).
+- **FO-8** A cancelled request produces zero further requests and zero circuit changes.
+- **FO-9** With the engine absent, the UI shows the setting as "saved, not yet active".
 
 ---
 
-## 7. Consistency review (documents)
+## 7. Migration from M1/M2 configuration
 
-Checks performed in this work, and results. The automated checks live in
-`tests/unit/test_architecture_consistency.py`.
+### 7.1 Current shape (M2, commit `7faf9a8` / `0f9e875`)
 
-| # | Check | Result |
+- `ConnectionConfig` has `role: primary|secondary` and `selected_model: str | None`.
+- `priority` is the default `100` for every connection, because M2 never set it.
+- `FailoverConfig` has no `enabled` field.
+- `ConnectionConfig` uses `extra="forbid"`. A file that still contains `role` fails validation
+  once the field is removed. The migration must therefore run **before** validation.
+
+### 7.2 Migration rules (load, in memory)
+
+1. Legacy `active` key: existing migration, unchanged.
+2. `selected_model` → `routing_models = [selected_model]` when `routing_models` is absent.
+   Then drop `selected_model`.
+3. Order the connections:
+   1. a connection with `role == "primary"` and `enabled` first (first such in file order wins);
+   2. then by `(priority, file position)`.
+4. Renumber `priority` to `0..n-1` in that order.
+5. Drop `role`. If several connections were marked primary, the others are demoted in the
+   ordering only. Record an INFO event that contains no key and no label.
+6. Missing `failover` → `enabled = false`.
+
+Load never writes to disk.
+
+### 7.3 Write behaviour
+
+- The first save of a migrated file writes the new format, with no `role` or `selected_model`.
+- Before that first write, the original file is copied to `config.json.pre-a1.bak` (created
+  once, never overwritten). The original file holds no key material, only references.
+- Save continues to write only `providers`. It never writes `PC_AGENT_*` environment values
+  (M2 fix).
+
+### 7.4 Compatibility
+
+- Schema version stays `1`. The change is additive plus removal, and it is handled by
+  migration on load. **Confirm** that no config files outside the development machines exist.
+  If any do, a version bump is needed.
+- A file written by the new build cannot be loaded by an M2 build. No downgrade path is
+  promised.
+
+### 7.5 Migration tests (to be written in the implementation step)
+
+Fixture-based, offline:
+- M2 with one primary; M2 with the primary as the second of three; M2 with the primary disabled;
+  M2 with two `role=primary` entries (first wins); M1 `active` key; `selected_model` without
+  `role`; file with `providers.failover` missing.
+- Round trip: load → save → load gives the same effective candidate order.
+- Backup written once; a second save does not overwrite it.
+- Environment override (`PC_AGENT_*`) is not written to the file (writer-level test).
+- Unknown keys are still rejected after migration (`extra="forbid"` preserved).
+
+---
+
+## 8. Implementation plan (for owner approval; NOT started)
+
+### 8.1 Exact code changes
+
+| File | Change | Affected tests |
 |---|---|---|
-| C1 | ADR-008 status is `Accepted` and not edited in its D-text | Verified by test |
-| C2 | No S0 document header says "Draft" after this amendment | Verified by test |
-| C3 | S0-03 contains the `UserCancelled` row only as a proposal | Verified by test (row is marked) |
-| C4 | Implemented adapters ⊆ D4 ∪ {openai}. Every catalogue entry marked available has an adapter | Verified by test |
-| C5 | `TimeoutError` exposes `outcome_unknown`, so the halt rule has a code anchor | Verified by test |
+| `providers/catalog.py` | Remove `anthropic` entry. Add `openrouter` (not available). Change the `sk-ant-` message to "not a supported provider in this version". | `test_provider_catalog.py` (Anthropic parametrisation, lines ~20 and ~39); `test_provider_setup.py` (line ~66); `test_architecture_consistency.py` (C7) |
+| `providers/config.py` | Remove `role` and its heal logic (`_migrate_and_heal_roles`). Add `routing_models`. Add `FailoverConfig.enabled`. Add migration (§7.2) as a before-validator. Validate unique enabled priorities. | `test_provider_roles.py` → renamed `test_provider_priority.py`; `test_provider_setup.py` (role assertions) |
+| `providers/setup.py` | `add_provider` (priority = max+1, no role). `set_primary` (§5.3). `select_model` → `routing_models`. `set_failover_enabled`. `remove_provider` renumbers. Remove role-based code paths. | `test_provider_setup.py` (44 tests) |
+| `config/settings.py` | `save_provider_items` writes `failover` as well as items. No `role` written. Creates the one-time `.pre-a1.bak`. | Writer-level tests (new) |
+| `ui/settings_controller.py` | `set_primary`, `move_up`, `move_down`, `set_failover_enabled`. Primary is derived from priority. | `test_settings_controller.py` (12 tests) |
+| `ui/settings_dialog.py` | Priority list with move up/down. Primary indicator derived from priority. Failover checkbox, default off, labelled "saved; not active until failover is available". Anthropic no longer listed (from catalogue). | Qt dialog tests: **need Windows** |
+| `ui/orb_panel.py` | No change. | — |
+| `tests/unit/test_architecture_consistency.py` | Update C3 and C7 to the approved state (§9 of this doc records the check); add register checks. | Self |
+
+No new dependency. No new network host. No adapter code.
+
+### 8.2 Dependencies and sequencing
+
+```
+Step P — Config and settings (after owner approves §8 and confirms §9 items)
+   catalogue scope · migration · primary/priority · failover setting persistence · settings UI
+   No network. No new adapter. No engine.
+        │
+S3 — Gemini adapter (native API) + detection hint verification (AIza / AQ.)
+        │
+S4 — Groq + OpenRouter adapters/profiles (OpenRouter per-request fallback disabled, A1-18)
+     + candidate pipeline (free_only filter, priority order, S0-03 §1–3)
+        │
+S5 — Failover engine (halts, circuits, ledger, cancellation)
+     → failover setting becomes active only here
+```
+
+A provider becomes **supported** only after its adapter's contract tests pass and an owner-run
+live check on Windows with a real key. Live keys are never used by the agent or stored in the repo.
+
+### 8.3 Compatibility checks before Step P
+
+- M1 OpenAI adapter and transport: unchanged.
+- M2 settings UI: unchanged apart from the changes in §8.1.
+- Existing M2 configs: migrated per §7; a fixture test for each M2 shape.
+
+---
+
+## 9. Items to confirm before Step P
+
+Only these need owner confirmation. Every other item is already approved.
+
+1. **A1-16:** the `routing_models` schema (§5.2).
+2. **A1-17:** the context-overflow rule (advance only to a larger window).
+3. **A1-18:** OpenRouter per-request provider-side fallback disabled.
+4. **A1-19:** same-connection retries still apply when failover is disabled.
+5. **A1-20:** one-time `config.json.pre-a1.bak` on first save.
+6. **§7.4:** no config files exist outside development machines.
+7. **A1-06:** the residual tie-break by connection `id`.
+
+---
+
+## 10. Microphone (unchanged)
+
+Voice input is **Phase 8 — Voice intelligence** (PROJECT_STATUS roadmap; ADR-008 D9 names
+microphone capture a future local component). The control stays disabled with an accurate
+explanation. No capture, permission, device, VAD or speech code, and no speech dependency is
+added in Phase 3.
+
+---
+
+## 11. Consistency review
+
+Automated in `tests/unit/test_architecture_consistency.py`:
+
+| # | Check | Status after this round |
+|---|---|---|
+| C1 | ADR-008 status `Accepted`; D1–D10 headings present | Verified by test |
+| C2 | No S0 header says Draft | Verified by test |
+| C3 | `UserCancelled` is an approved row of the S0-03 failure table | Verified by test |
+| C4 | Adapters implemented ⊆ D4 | Verified by test |
+| C5 | `TimeoutError` exposes `outcome_unknown` | Verified by test |
 | C6 | S0-09 row S0 reads ADR-008 `Accepted` | Verified by test |
-| C7 | Anthropic is not in D4 and not in the sprint plan (A1-01 open) | Verified by test |
+| C7 | Catalogue kinds ⊆ D4, except `anthropic`, which is recorded as out of scope with no adapter | Verified by test (catalogue removal is Step P) |
 | C8 | Failover cannot select a paid candidate under `free_only` | Specified (S0-04 P3). Not testable until S4/S5. |
-
----
-
-## 8. Revised sprint dependencies
-
-No sprint is moved, except as the owner approves.
-
-```
-S1 (done) ── S2 (transport, outcome_unknown)
-                ├── S3 Gemini adapter, list_models ── S4 (selection, priority UI, failover toggle)
-                └── S4 Groq + OpenRouter profiles ───┘
-                                                       └── S5 failover engine, halts, refutation
-```
-
-- The **UI** for connections, models, primary, priority and the failover toggle can be
-  built in S4 against the pipeline. It must not show a failover result before S5 exists.
-- Schema changes A1-05 and A1-07 touch S1 code. They should be approved before S4 starts.
-
----
-
-## 9. Microphone placement (Workstream B result)
-
-- **Phase placement:** voice input is **Phase 8 — Voice intelligence** (PROJECT_STATUS.md,
-  README roadmap). ADR-008 D9 names microphone capture as a future local component in
-  Phases 5–8. `src/pc_agent/voice/__init__.py` is a stub marked Phase 8.
-- **Current state:** the button is disabled by design. No capture, permission, device,
-  voice-activity or speech-to-text code exists.
-- **Why it is not implemented now:** it is outside Phase 2 (orb UI), Phase 3 (providers)
-  and Phase 4 (brain). It would also need new audio and speech dependencies, which
-  require approval.
-- **Plan when Phase 8 is approved:** see the Report B section of the delivery notes and
-  `docs/phase8/` (to be written with Phase 8 approval). In outline: a local capture module
-  behind a permission and device check; state kept separate from provider readiness and
-  task execution; no raw audio leaves the PC without an explicit, configured speech
-  provider and consent.
-
----
-
-## 10. Owner decisions required
-
-1. A1-01 Provider set (D4 with OpenRouter, or Anthropic instead, or both).
-2. A1-05 Remove `role`, derive primary from `priority`.
-3. A1-07 `failover.enabled` and its default.
-4. A1-09 Keep failover engine in S5, or move a minimal version earlier.
-5. A1-10 `UserCancelled` row.
-6. A1-11 Circuit numeric values.
-7. A1-12 Provider detection behaviour.
-8. A1-13 Keys sent only to the selected provider.
-9. Confirm the key formats in §4.1 table before Gemini or Groq detection is implemented.
+| C9 | Register: every row has a valid status | Verified by test |
+| C10 | S0-01 `FailoverConfig.enabled` defaults to `False` | Verified by test |
+| C11 | PROJECT_STATUS has the 2026-12-30 entry and no open "proposed" A1 entry | Verified by test |

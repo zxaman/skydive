@@ -1,8 +1,8 @@
-"""Architecture consistency checks between ADR-008, the S0 set, and code (offline).
+"""Architecture consistency checks between ADR-008, the S0 set, Amendment A1 and code (offline).
 
-These tests guard against documents and code drifting apart. They do not decide
-open questions: where a question is still open (Amendment A1), the test checks that
-the open item is recorded, not what the answer is.
+These tests stop documents and code drifting apart. They check the approved state
+recorded in Amendment A1 (owner-reviewed 2026-12-30). They do not decide open items:
+items still awaiting confirmation are checked for being recorded, not for their answer.
 """
 
 from __future__ import annotations
@@ -16,9 +16,18 @@ from pc_agent.providers.errors import TimeoutError as ProviderTimeoutError
 ROOT = Path(__file__).resolve().parents[2]
 ADR_008 = ROOT / "docs" / "adr" / "ADR-008-cloud-first-multi-provider-llm-architecture.md"
 S0_DIR = ROOT / "docs" / "phase3"
-S0_09 = S0_DIR / "S0-09-sprint-plan.md"
+S0_01 = S0_DIR / "S0-01-configuration-models.md"
 S0_03 = S0_DIR / "S0-03-selection-and-fallback.md"
+S0_09 = S0_DIR / "S0-09-sprint-plan.md"
 AMENDMENT = S0_DIR / "AMENDMENT-A1-multi-provider-failover.md"
+PROJECT_STATUS = ROOT / "PROJECT_STATUS.md"
+
+#: Provider kinds excluded from Phase 3 by owner decision A1-01. A catalogue entry for
+#: one of these is allowed only while it is unavailable, until the catalogue removal
+#: in the Step P implementation (A1 §8.1) lands.
+OUT_OF_SCOPE_KINDS = {"anthropic"}
+
+VALID_REGISTER_STATUSES = ("APPROVED", "PROVISIONAL", "CLARIFIED", "APPLIED")
 
 
 def _read(path: Path) -> str:
@@ -26,6 +35,7 @@ def _read(path: Path) -> str:
 
 
 def _flat(path: Path) -> str:
+    """Whitespace-normalised text, for phrases that a Markdown line wrap may split."""
     return " ".join(_read(path).split())
 
 
@@ -36,20 +46,40 @@ def _d4_text() -> str:
     return match.group(0)
 
 
+def _register_rows() -> list[list[str]]:
+    rows = []
+    for line in _read(AMENDMENT).splitlines():
+        if re.match(r"^\| A1-\d\d[a-z]? \|", line):
+            # GFM tables allow an escaped pipe inside a code span;
+            # split only on unescaped pipes.
+            cells = re.split(r"(?<!\\)\|", line.strip().strip("|"))
+            rows.append([cell.strip().replace("\\|", "|") for cell in cells])
+    return rows
+
+
+# --- ADR-008 and its decisions --------------------------------------------------
+
+
 def test_adr_008_status_is_still_accepted() -> None:
-    # C1: the amendment must not change the ADR status.
     assert "- **Status:** Accepted" in _read(ADR_008)
 
 
 def test_adr_008_decisions_d1_to_d10_are_all_present() -> None:
-    # C1: the amendment adds a pointer only; decision headings must remain.
     text = _read(ADR_008)
     for n in range(1, 11):
         assert re.search(rf"\*\*D{n} —", text), f"D{n} heading missing from ADR-008"
 
 
+def test_adr_008_points_to_amendment_a1_without_changing_decisions() -> None:
+    text = _flat(ADR_008)
+    assert "Amendment A1 was owner-reviewed on 2026-12-30" in text
+    assert "docs/phase3/AMENDMENT-A1-multi-provider-failover.md" in text
+
+
+# --- S0 documents ------------------------------------------------------------------
+
+
 def test_no_s0_document_still_claims_draft() -> None:
-    # C2: the README and the B2 record say the S0 set is approved.
     offenders = [
         p.name for p in sorted(S0_DIR.glob("S0-*.md")) if "Draft — awaiting approval" in _read(p)
     ]
@@ -57,56 +87,144 @@ def test_no_s0_document_still_claims_draft() -> None:
 
 
 def test_sprint_plan_row_s0_matches_adr_status() -> None:
-    # C6: S0-09 must not describe ADR-008 as Proposed.
     row = next(line for line in _read(S0_09).splitlines() if line.startswith("| **S0**"))
     assert "ADR-008 (`Accepted`" in row, row
     assert "`Proposed`" not in row, row
 
 
+def test_sprint_plan_keeps_failover_engine_in_s5() -> None:
+    # A1-09: the engine is S5. The S5 row must name it.
+    row = next(line for line in _read(S0_09).splitlines() if line.startswith("| **S5**"))
+    assert "Failover engine" in row, row
+
+
+def test_user_cancellation_is_an_approved_failure_row() -> None:
+    # C3 / A1-10: UserCancelled is a table row now that the owner approved it.
+    rows = [
+        line
+        for line in _read(S0_03).splitlines()
+        if line.startswith("|") and "UserCancelled" in line
+    ]
+    assert len(rows) == 1, rows
+    assert "abort immediately" in rows[0]
+    assert "Proposed" not in _read(S0_03)
+
+
+def test_context_overflow_rule_matches_between_s0_03_and_s0_08() -> None:
+    # A1-17: both documents say "advance only to a larger known window".
+    assert "larger known context window" in _flat(S0_03)
+    assert "larger known context window" in _flat(
+        ROOT / "docs" / "phase3" / "S0-08-api-normalization.md"
+    )
+
+
+def test_auth_failure_stays_blocked_until_replaced_or_revalidated() -> None:
+    # A1-11b: an AuthError circuit is not timer-based.
+    text = _flat(S0_03)
+    assert "until the credential is replaced or explicitly revalidated" in text
+
+
+def test_s0_01_failover_defaults_to_disabled_and_has_no_role_field() -> None:
+    # C10 / A1-05, A1-07: the approved schema in the S0-01 block.
+    text = _read(S0_01)
+    match = re.search(r"class FailoverConfig\(BaseModel\):\n(    .*\n)+", text)
+    assert match, "FailoverConfig block not found in S0-01"
+    assert "enabled: bool = False" in match.group(0)
+    assert "role" not in text.split("class ConnectionConfig")[1].split("class SelectionConfig")[0]
+
+
+def test_s0_01_connection_priority_is_the_only_ordering_field() -> None:
+    text = _read(S0_01)
+    assert "priority: int = 100" in text
+    assert "routing_models" in text
+
+
+def test_failover_setting_is_described_as_stored_only_until_s5() -> None:
+    assert "until then the setting is stored only" in _flat(S0_03)
+
+
+# --- Provider set and catalogue ----------------------------------------------------
+
+
 def test_implemented_adapters_are_named_in_adr_d4() -> None:
-    # C4: a provider is supported only if it has an adapter and is a planned provider.
+    # C4: an adapter may exist only for a planned provider.
     d4 = _d4_text().lower()
     for spec in CATALOG:
         if spec.adapter_available:
             assert spec.kind in d4, f"{spec.kind} has an adapter but is not in ADR-008 D4"
 
 
-def test_every_catalogue_kind_is_in_d4_or_an_open_item() -> None:
-    # C7: the provider set is an open owner decision (A1-01). Each catalogue
-    # entry must either appear in D4 or be recorded in the amendment.
+def test_catalogue_kinds_are_in_d4_or_explicitly_out_of_scope() -> None:
+    # C7 / A1-01: Anthropic is out of Phase 3 scope. Any catalogue kind outside D4
+    # must be on the explicit out-of-scope list and must have no adapter.
     d4 = _d4_text().lower()
-    amendment = _read(AMENDMENT).lower()
     for spec in CATALOG:
-        assert spec.kind in d4 or spec.kind in amendment, spec.kind
+        if spec.kind in d4:
+            continue
+        assert spec.kind in OUT_OF_SCOPE_KINDS, f"{spec.kind} is neither in D4 nor out of scope"
+        assert spec.adapter_available is False, (
+            f"{spec.kind} is out of scope and must not have an adapter"
+        )
 
 
-def test_amendment_records_open_provider_set_question() -> None:
-    # A1-01 must stay visible until the owner decides.
-    assert "A1-01" in _read(AMENDMENT)
-    assert "NEEDS OWNER APPROVAL" in _read(AMENDMENT)
+def test_anthropic_is_recorded_as_out_of_scope_in_the_amendment() -> None:
+    text = _flat(AMENDMENT)
+    assert "| Anthropic | **No — excluded from Phase 3 (A1-01)**" in text
+    assert "A1-01" in text
+
+
+def test_only_openai_is_marked_as_having_an_adapter_in_the_amendment() -> None:
+    # Owner rule: never report a provider as supported merely because it is catalogued.
+    text = _read(AMENDMENT)
+    status_rows = [
+        line
+        for line in text.splitlines()
+        if line.startswith("| Google Gemini")
+        or line.startswith("| Groq")
+        or line.startswith("| OpenRouter")
+    ]
+    assert status_rows, "provider status rows missing"
+    for row in status_rows:
+        assert "No (S" in row or "No |" in row, row
 
 
 def test_timeout_error_exposes_outcome_unknown() -> None:
-    # C5: the halt rule (S0-03 §5, S0-07 §3) needs a code anchor.
     assert ProviderTimeoutError(outcome_unknown=True).outcome_unknown is True
     assert ProviderTimeoutError(outcome_unknown=False).outcome_unknown is False
 
 
 def test_halt_rule_text_is_present_in_adr_and_failover_spec() -> None:
-    # outcome_unknown halts the whole logical request: no cross-provider failover.
-    # The ADR wraps this phrase across lines, so compare normalised whitespace.
     phrase = "no automatic cross-provider failover"
     assert phrase in _flat(ADR_008)
     assert phrase in _flat(S0_03)
 
 
-def test_user_cancellation_is_only_a_proposal_until_approved() -> None:
-    # A1-10: the row must be marked as proposed, not silently added to the table.
-    text = _read(S0_03)
-    assert "UserCancelled" in text
-    line = next(line for line in text.splitlines() if "UserCancelled" in line)
-    assert "Proposed" in line, line
-    table_rows = [
-        line for line in text.splitlines() if line.startswith("|") and "UserCancelled" in line
-    ]
-    assert table_rows == [], "UserCancelled must not be a table row until approved"
+# --- Amendment A1 register and status log -----------------------------------------
+
+
+def test_register_rows_all_have_a_valid_status() -> None:
+    # C9: every decision row carries one of the defined status words.
+    rows = _register_rows()
+    assert len(rows) >= 20, f"expected the full register, found {len(rows)} rows"
+    for row in rows:
+        status = row[3]
+        assert any(word in status for word in VALID_REGISTER_STATUSES), row
+
+
+def test_register_records_the_owner_approvals() -> None:
+    by_id = {row[0]: row for row in _register_rows()}
+    for approved in ("A1-01", "A1-05", "A1-07", "A1-09", "A1-10", "A1-12", "A1-13"):
+        assert "APPROVED" in by_id[approved][3], approved
+    assert "PROVISIONAL" in by_id["A1-11"][3]
+
+
+def test_provisional_circuit_values_are_not_marked_approved() -> None:
+    row = {r[0]: r for r in _register_rows()}["A1-11"]
+    assert "APPROVED" not in row[3]
+
+
+def test_project_status_has_the_2026_12_30_amendment_entry() -> None:
+    text = _read(PROJECT_STATUS)
+    assert "- **2026-12-30** — Phase 3 **Amendment A1 finalised" in text
+    assert "2026-12-19** — Phase 3 **architecture amendment A1" not in text
+    assert "**Updated:** 2026-12-30" in text

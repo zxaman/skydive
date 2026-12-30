@@ -106,7 +106,7 @@ four-condition gate of [S0-02](S0-02-capability-registry.md) §5.
 |---|---|---|---|---|---|
 | Unsupported capability — 400/404/422 + allowlist phrase + capability exercised + confidence ≥ probable | Proven (response received) | `UnsupportedCapabilityError` | No (same candidate) | Yes — advance (after suspect/refute gate) | **Yes — only class** |
 | Invalid request schema — 400/422, malformed messages/tools JSON, no capability phrase | Proven (response received) | `InvalidRequestError` | No | Only if window-dependent; else surface | No |
-| Context/window overflow — 400 + `context_length_exceeded` / `max_tokens` too large | Proven (response received) | `ContextTooLargeError` | No | Yes — advance candidate | **No** (size ≠ capability) |
+| Context/window overflow — 400 + `context_length_exceeded` / `max_tokens` too large | Proven (response received) | `ContextTooLargeError` | No | Yes — advance only to a candidate with a larger known context window (A1-17) | **No** (size ≠ capability) |
 | Content filter — `content_filter`/safety finish or code | Proven (response received) | `ContentFilterError` | No — do not hammer | No — surface | No |
 | Invalid API key — 401/403 + `invalid_api_key`/`UNAUTHENTICATED` | Proven (response received) | `AuthError` | No | Yes — circuit connection, advance to other accounts | No |
 | Rate limit (transient) — 429 + `Retry-After`/`rate_limit` | Proven (response received) | `RateLimitError` | Yes — backoff within budget | Yes — after budget exhausted | No |

@@ -12,7 +12,7 @@ this S0 set is explicitly approved.**
 | **S1** | Config schema (`ProvidersConfig`, S0-01) · adapter registry + quarantine · error taxonomy (`providers/errors.py`) · credential stores + redaction processor + pre-flight (S0-06) · URL validator + flag ladder + import stripping (S0-05) · capability records + pre-flight filter interface (S0-02) · `RequestCheckpoint` types (S0-07) · status vocabulary (S0-04) · durable billing-safety state mechanism decision (S0-04 §8: dispatch markers, outcome receipts, freeze records) | S0 approved | ruff · mypy native+win32 · compileall · focused + full pytest · Windows CredMan smoke |
 | **S2** | `SafeHTTPTransport` (R1/R2/R5, timeouts, size caps, **client pool with bounded lifecycle/concurrency**, S0-05 §5) · **IP pinning (TLS-preserving) — prerequisite for custom-endpoint enablement (S0-05 §3)** · canonical types (S0-08) · `outcome_unknown` classification (S0-07) · OpenAI adapter profile + mock-transport harness · classifier skeleton | S1 | Gates + transport security unit matrix (S0-05 §8) + pinning TLS assertions |
 | **S3** | Gemini native adapter · `list_models` discovery + cache (S0-02 §4) · capability index build | S2 | Gates + Gemini round-trip contract suite |
-| **S4** | Groq + OpenRouter profiles (OpenRouter fallback disabled, cost extraction) · selection modes + candidate pipeline (S0-03 §1–3) · quota header parsing (P6 inputs) | S2 (parallel with S3 after S2) | Gates + selection matrix tests |
+| **S4** | Groq + OpenRouter profiles (OpenRouter provider-side fallback disabled per request, A1-18; cost extraction) · selection modes + candidate pipeline (S0-03 §1–3) · quota header parsing (P6 inputs) | S2 (parallel with S3 after S2) | Gates + selection matrix tests |
 | **S5** | Failover engine incl. **halt-on-`outcome_unknown`** (S0-03 §4) · `RequestCheckpoint` engine (staging/commit/discard, S0-07) · refutation machine (S0-02 §5) · preventive gates integration P1–P7 + egress assert + **request-level eligibility predicate** + detective D1/D2 (S0-04) · durable dispatch markers + outcome receipts + freeze persistence with immediate in-process exclusion (S0-04 §8 persistence ordering) · P5 verified zero-spend ceiling · circuits · TTL re-verification | S3 **and** S4 | Gates + mutation tests (P3/P4 independence, commit rules, uncertain-outcome halt) + full failover matrix |
 
 Dependency graph:
@@ -82,3 +82,11 @@ hotkey/settings-persistence UI beyond provider configuration · changes to
    scope.
 3. Export/import command and rotation UX in S1 vs later phase (S0-06 §10
    recommendation: minimal in S1).
+
+## Amendment A1 sequencing (owner-reviewed 2026-12-30)
+
+- Provider scope is OpenAI, Gemini, Groq and OpenRouter. Anthropic is excluded from Phase 3 (A1-01).
+- Config, primary selection, priority order and the failover setting may be implemented before S4 (A1-09). Their migration is in A1 §7.
+- The failover engine stays in **S5** (A1-09).
+- Gemini is S3, Groq and OpenRouter are S4. A provider is **supported** only after its adapter contract tests pass and an owner-run live check on Windows.
+- Confirmation items before the config step: A1 §9.

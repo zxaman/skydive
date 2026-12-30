@@ -39,7 +39,7 @@ ordering):
 
 1. **Hard filters** (§1) — capability, billing, quarantine, enabled.
 2. **Health** — recent per-candidate success/failure; circuit-break after N
-   consecutive failures (cooldown, then half-open probe).
+   consecutive failures (cooldown, then half-open probe). Provisional values (A1-11): 3 consecutive transient failures, 60 s cooldown, one half-open probe.
 3. **Freshness** — pricing claim and discovery TTLs (stale → already
    filtered out at hard gates).
 4. **Priority tie-break** — lower `priority` wins.
@@ -50,6 +50,8 @@ ordering):
 after the gates.
 
 ## 4. Failover state machine
+
+**Failover setting (A1-07, approved):** `FailoverConfig.enabled`, default `false`. Disabled: only the primary is attempted; same-connection retries follow the table below; no advance to another connection, model or provider (A1-19). Enabled: the table below applies. The engine is S5; until then the setting is stored only.
 
 Per request, within `FailoverConfig` budgets (`max_attempts`,
 `retry_budget_s`, jittered exponential backoff from `backoff_base_s`):
@@ -63,10 +65,11 @@ Per request, within `FailoverConfig` budgets (`max_attempts`,
 | `TimeoutError`, non-delivery **proven** (pre-send/connect phase) | retry-same; **free-only eligibility re-evaluated first** | No |
 | `outcome_unknown` (after-send timeout or any delivery-not-proven failure) | **HALT the entire logical request** — no same-provider retry, **no cross-provider failover** | No |
 | `UnsupportedCapabilityError` (gated, S0-02 §5) | suspect/refute, advance | **Yes — only class** |
-| `AuthError` (401/403) | circuit-break connection, advance to other accounts | No |
+| `AuthError` (401/403) | circuit-break connection until the credential is replaced or explicitly revalidated (A1-11b); advance to other configured connections | No |
 | `CredentialNotFoundError` | connection → `credential_missing`, advance (S0-06) | No |
 | `CredentialReadError` (transient store read failure) | backoff retry same connection; **not** marked missing | No |
-| `InvalidRequestError` / `ContextTooLargeError` | advance if window-dependent; else surface | No |
+| `InvalidRequestError` (permanent, not window-dependent) | surface; never advance (A1-17) | No |
+| `ContextTooLargeError` | advance only to a candidate with a larger known context window; otherwise surface (A1-17) | No |
 | `PaidFeatureDisabledError` / `CreditSpendDisabledError` | **abort** — never advance to a higher-consent candidate | — |
 | `ContentFilterError` | **surface** — never advance, do not hammer (S0-08 §6) | No |
 | `ModelUnavailableError` | circuit-break connection/model; surface — **no ordinary failover** (S0-08 §6) | No |
@@ -74,8 +77,9 @@ Per request, within `FailoverConfig` budgets (`max_attempts`,
 | Billing `402` / `insufficient_balance` | **freeze** (`paid_detected`, S0-04 D2) — no advance under `free_only` | No |
 | `NoCandidateError` | abort with explicit "no eligible candidate" | — |
 | Budget exhausted / all candidates failed | abort with attempt ledger attached | — |
+| `UserCancelled` (user pressed Stop/Cancel) | **abort immediately**: no retry, no advance, no circuit change, no refutation (A1-10) | No |
 
-> **Proposed (Amendment A1-10, not yet approved):** add a row `UserCancelled` (user pressed Stop/Cancel) → **abort**; no retry, no advance, no circuit change, no refutation. Also proposed: a `failover.enabled` switch (A1-07). When disabled, only the primary is attempted. See [A1](AMENDMENT-A1-multi-provider-failover.md) §6.
+> **Amendment A1 (owner-reviewed 2026-12-30):** the `UserCancelled` row, the `failover.enabled` setting and the A1-17 context rule are approved and reflected in §4. See [A1](AMENDMENT-A1-multi-provider-failover.md).
 
 Any error class not listed in this table follows the **Failover
 permitted?** column of [S0-08](S0-08-api-normalization.md) §6, which is
