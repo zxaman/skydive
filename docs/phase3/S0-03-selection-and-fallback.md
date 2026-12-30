@@ -61,7 +61,7 @@ Per request, within `FailoverConfig` budgets (`max_attempts`,
 | Success | commit response, finish | — |
 | `RateLimitError` (429, transient) | backoff, retry same; budget exhausted → advance | No |
 | `QuotaExceededError` (free-tier exhausted) | cool down connection until reset, advance | No |
-| `ServerError` (5xx/529) | bounded retry-same, then advance | No |
+| `ServerError` (5xx/529) | bounded retry-same, then advance *(under review: halt as uncertain, no retry, no advance; see note below the table)* | No |
 | `TimeoutError`, non-delivery **proven** (pre-send/connect phase) | retry-same; **free-only eligibility re-evaluated first** | No |
 | `outcome_unknown` (after-send timeout or any delivery-not-proven failure) | **HALT the entire logical request** — no same-provider retry, **no cross-provider failover** | No |
 | `UnsupportedCapabilityError` (gated, S0-02 §5) | suspect/refute, advance | **Yes — only class** |
@@ -80,6 +80,8 @@ Per request, within `FailoverConfig` budgets (`max_attempts`,
 | `UserCancelled` (user pressed Stop/Cancel) | **abort immediately**: no retry, no advance, no circuit change, no refutation (A1-10) | No |
 
 > **Amendment A1 (owner-reviewed 2026-12-30):** the `UserCancelled` row, the `failover.enabled` setting and the A1-17 context rule are approved and reflected in §4. See [A1](AMENDMENT-A1-multi-provider-failover.md).
+
+> **Under review (2026-12-30, not approved):** the `ServerError` row changes to "halt as uncertain: no retry, no advance" (processing may already have occurred; see [RETRY-SAFETY-PROPOSAL-OD-23](RETRY-SAFETY-PROPOSAL-OD-23.md) revision 2, §2–§3, Q-R1). This document remains Draft.
 
 Any error class not listed in this table follows the **Failover
 permitted?** column of [S0-08](S0-08-api-normalization.md) §6, which is

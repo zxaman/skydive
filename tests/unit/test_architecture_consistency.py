@@ -468,10 +468,12 @@ def test_speech_evaluation_covers_every_owner_criterion_and_excludes_cloud() -> 
 
 def test_retry_proposal_never_retries_outcome_unknown_or_auth_or_cancel() -> None:
     text = _flat(RETRY_OD23)
-    assert "`outcome_unknown = True`, including after-send" in text
-    assert "**Absolute.**" in text
+    assert (
+        "Any outcome with `outcome_unknown = True`, in either mode, "
+        "including category C. **Absolute.**" in text
+    )
     assert "`AuthError` (401 and 403)" in text
-    assert "`UserCancelled`." in text
+    assert "`UserCancelled`, and `CredentialNotFoundError`." in text
     assert "to another connection" in text and "without confirmation" in text
 
 
@@ -491,7 +493,7 @@ def test_retry_placement_is_s2_for_same_connection_and_s5_for_failover() -> None
     assert "**S5** | Failover engine is S5" in text or "**S5** | Failover engine" in text
     package = _read(ROOT / "docs" / "phase3" / "OWNER-APPROVAL-PACKAGE.md")
     od23 = next(line for line in package.splitlines() if line.startswith("| **OD-23**"))
-    assert "**S2** for same-connection retry" in od23
+    assert "S2 call path; S5 proposals" in od23
     assert "| S5 retry budget |" not in od23
 
 

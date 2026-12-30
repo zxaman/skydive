@@ -102,8 +102,8 @@ immediately. The request does not continue on any candidate until the user confi
 The active selection stays unchanged until then.
 
 **Same-connection retries (OD-23 proposal, [RETRY-SAFETY-PROPOSAL-OD-23.md](RETRY-SAFETY-PROPOSAL-OD-23.md)):**
-retry only the classes in its §3 (`RateLimitError` without quota codes, bounded `ServerError`, proven non-delivery
-`TimeoutError`, transient `CredentialReadError`). Never after `outcome_unknown`, never after cancellation, never after a
+retry only the classes in its §3 (`RateLimitError` with a rate-limit code, proven non-delivery
+`TimeoutError`, transient `CredentialReadError`). **`ServerError` (5xx) is not retried and halts as uncertain** (revision 2, Q-R1). Never after `outcome_unknown`, never after cancellation, never after a
 streamed byte, never to another connection.
 
 **Failover test IDs (proposed):** FO-12 (no attempt on another candidate before confirmation), FO-13 (selection unchanged
@@ -175,7 +175,7 @@ is consistent with ADR-008 and the binding local-first rule. The one new outboun
 ## 7. Decisions needed from the owner
 
 1. Approve or amend D6(b) and D7 (OD-01), and A1-21 (OD-07). Decide them together, with OD-04.
-2. Confirm the retry rules and open points Q-R1 to Q-R3 (OD-23).
+2. Confirm the retry rules (revision 2) and open points Q-R1 to Q-R5 (OD-23). Q-R1 now means: 5xx is uncertain, no retry.
 3. Choose the speech engine direction (OD-21): Option A recommended, dependency approval after your review.
 4. Confirm the model download method (Q-V3) and the output script policy (Q-V1).
 5. Decide the voice placement and scope (OD-19, OD-20, OD-22).
