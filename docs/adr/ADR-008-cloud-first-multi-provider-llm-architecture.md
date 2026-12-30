@@ -84,6 +84,8 @@ original hostname and correct SNI preserved
 priority tie-break. Both modes pass the same hard gates (billing, capability,
 quarantine) before scoring.
 
+> **Documentation note (2026-12-30):** the text above is the accepted D6 text and remains operative. A **proposed** replacement for mode (b) is in [ADR-008 D6(b) and D7 amendment proposal](ADR-008-D7-amendment-proposal.md) §4 and is **NOT APPROVED**. Under the proposal, mode (b) would rank and present alternatives without changing the active selection.
+
 **D7 — Strict free-only default with no silent paid fallback.** Every
 connection carries `billing_consent: free_only | allow_credits | allow_paid`,
 default `free_only`. `free_only` eligibility requires **reliable evidence
@@ -105,6 +107,8 @@ automatic cross-provider failover
 [S0-07](../phase3/S0-07-requestcheckpoint-boundary.md)). Preventive controls
 are strictly separated from detective (post-response) controls — see
 [S0-04](../phase3/S0-04-free-only-billing-threat-model.md).
+
+> **Documentation note (2026-12-30):** the text above is the accepted D7 text and remains operative. A **proposed** replacement (explicit confirmation for every switch, free and paid permitted) is in [ADR-008 D6(b) and D7 amendment proposal](ADR-008-D7-amendment-proposal.md) §5 and is **NOT APPROVED**. The final wording is in [FINAL-ARCHITECTURE-REVIEW](../phase3/FINAL-ARCHITECTURE-REVIEW.md) §2.
 
 **D8 — Per-model capability detection.** Capability records are keyed by
 `(connection, model)` — never inherited from the provider kind. Effective set

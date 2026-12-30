@@ -422,3 +422,110 @@ def test_usage_storage_is_recorded_as_a_proposed_sqlite_decision() -> None:
     assert "Local SQLite" in text
     assert "proposed decision OD-16" in text
     assert "open item" not in text
+
+
+# --- Final review round (2026-12-30): OD-21 speech evaluation, OD-23 retries, final wording ---
+
+SPEECH_EVAL = ROOT / "docs" / "roadmap" / "SPEECH-ENGINE-EVALUATION.md"
+RETRY_OD23 = ROOT / "docs" / "phase3" / "RETRY-SAFETY-PROPOSAL-OD-23.md"
+FINAL_REVIEW = ROOT / "docs" / "phase3" / "FINAL-ARCHITECTURE-REVIEW.md"
+
+
+def test_speech_evaluation_selects_nothing_and_adds_no_dependency() -> None:
+    text = _flat(SPEECH_EVAL)
+    assert "**Status: EVALUATION ONLY. NOTHING SELECTED OR INSTALLED.**" in text
+    assert (
+        "**Status: PENDING OWNER APPROVAL. Nothing is selected, installed or downloaded.**" in text
+    )
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
+    for name in (
+        "faster-whisper",
+        "faster_whisper",
+        "whisper",
+        "vosk",
+        "ctranslate2",
+        "sounddevice",
+        "pyaudio",
+    ):
+        assert name not in pyproject, f"speech dependency {name} must not be added before approval"
+
+
+def test_speech_evaluation_covers_every_owner_criterion_and_excludes_cloud() -> None:
+    text = _flat(SPEECH_EVAL)
+    for criterion in (
+        "Windows compatibility",
+        "Hindi accuracy",
+        "Hinglish",
+        "CPU requirements",
+        "Model download size",
+        "Licence",
+        "Offline operation",
+        "Integration complexity",
+    ):
+        assert criterion in text, criterion
+    assert "Excluded before comparison: cloud speech APIs" in text
+
+
+def test_retry_proposal_never_retries_outcome_unknown_or_auth_or_cancel() -> None:
+    text = _flat(RETRY_OD23)
+    assert "`outcome_unknown = True`, including after-send" in text
+    assert "**Absolute.**" in text
+    assert "`AuthError` (401 and 403)" in text
+    assert "`UserCancelled`." in text
+    assert "to another connection" in text and "without confirmation" in text
+
+
+def test_retry_proposal_limits_match_the_approved_config_defaults() -> None:
+    text = _flat(RETRY_OD23)
+    assert "3 (1 + 2 retries)" in text
+    assert "`FailoverConfig.max_attempts` (S0-01 default 4)" in text
+    assert "`retry_budget_s` (total wait" in text and "| 30 s |" in text
+    assert "`backoff_base_s` = 0.5 s" in text
+    s01 = (ROOT / "docs" / "phase3" / "S0-01-configuration-models.md").read_text(encoding="utf-8")
+    assert "max_attempts: int = 4" in s01 and "retry_budget_s: float = 30.0" in s01
+
+
+def test_retry_placement_is_s2_for_same_connection_and_s5_for_failover() -> None:
+    text = _flat(RETRY_OD23)
+    assert "**S2** (transport and OpenAI adapter, S0-09)" in text
+    assert "**S5** | Failover engine is S5" in text or "**S5** | Failover engine" in text
+    package = _read(ROOT / "docs" / "phase3" / "OWNER-APPROVAL-PACKAGE.md")
+    od23 = next(line for line in package.splitlines() if line.startswith("| **OD-23**"))
+    assert "**S2** for same-connection retry" in od23
+    assert "| S5 retry budget |" not in od23
+
+
+def test_od21_row_records_recommendation_without_selection() -> None:
+    package = _read(ROOT / "docs" / "phase3" / "OWNER-APPROVAL-PACKAGE.md")
+    od21 = next(line for line in package.splitlines() if line.startswith("| **OD-21**"))
+    assert "Not chosen" in od21
+    assert "recommendation: faster-whisper" in od21
+    assert "No package, no model download, no install until you approve" in od21
+
+
+def _quoted_block(path: Path, start_marker: str) -> str:
+    """Return the blockquote that begins with start_marker, with the quote markers removed."""
+    lines = _read(path).splitlines()
+    for i, line in enumerate(lines):
+        if start_marker in line and line.lstrip().startswith(">"):
+            block = []
+            for candidate in lines[i:]:
+                if not candidate.lstrip().startswith(">"):
+                    break
+                block.append(candidate.lstrip()[1:].strip())
+            return " ".join(part for part in block if part)
+    raise AssertionError(f"{start_marker!r} not found in {path}")
+
+
+def test_final_review_wording_matches_the_proposal_for_d6b_and_d7() -> None:
+    proposal = ROOT / "docs" / "adr" / "ADR-008-D7-amendment-proposal.md"
+    d6_prop = _quoted_block(proposal, "D6 (proposed amendment of mode (b))")
+    d7_prop = _quoted_block(proposal, "D7 (proposed) — Explicit confirmation")
+    d6_rev = _quoted_block(FINAL_REVIEW, "D6 (proposed amendment of mode (b))")
+    d7_rev = _quoted_block(FINAL_REVIEW, "D7 (proposed) — Explicit confirmation")
+    assert _flat_text(d6_rev) == _flat_text(d6_prop)
+    assert _flat_text(d7_rev) == _flat_text(d7_prop)
+
+
+def _flat_text(s: str) -> str:
+    return " ".join(s.split())
