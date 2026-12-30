@@ -163,14 +163,19 @@ def atomic_write_bytes(target: Path, payload: bytes) -> None:
         raise
 
 
+def _write_new_backup(backup: Path, original: bytes) -> None:
+    """Exclusive create (``xb``), then fsync. Raises ``FileExistsError`` if present."""
+    with backup.open("xb") as handle:
+        handle.write(original)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _ensure_backup(target: Path, original: bytes) -> None:
     """A1 §7.4 steps 2-4: exclusive-create backup, then verify its bytes."""
     backup = backup_path_for(target)
     try:
-        with backup.open("xb") as handle:
-            handle.write(original)
-            handle.flush()
-            os.fsync(handle.fileno())
+        _write_new_backup(backup, original)
     except FileExistsError:
         try:
             existing = backup.read_bytes()

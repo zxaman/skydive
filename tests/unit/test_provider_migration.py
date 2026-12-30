@@ -424,3 +424,22 @@ def test_disabled_connections_may_share_a_priority() -> None:
         {"items": [_conn("a", priority=0), _conn("b", priority=0, enabled=False)]}
     )
     assert len(cfg.items) == 2
+
+
+# -- AC-1.4 byte verification of the backup -----------------------------------------
+
+
+def test_a_backup_that_does_not_verify_stops_the_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "config.json"
+    original = _write(path, _doc({"items": [_conn("a", role="primary")]}))
+    cfg = AppConfig.load(path)
+
+    def _truncated(backup: Path, data: bytes) -> None:
+        backup.write_bytes(data[: len(data) // 2])
+
+    monkeypatch.setattr(migration, "_write_new_backup", _truncated)
+    with pytest.raises(ConfigError, match="could not be verified"):
+        save_provider_items(cfg.providers.items, path)
+    assert path.read_bytes() == original
