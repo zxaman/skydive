@@ -56,6 +56,13 @@ _MODEL_NOT_LISTED = (
 )
 
 
+def _is_shared(providers: ProvidersConfig, connection_id: str, ref: str | None) -> bool:
+    """True when another connection in *providers* references the same credential."""
+    return ref is not None and any(
+        c.id != connection_id and c.credential_ref == ref for c in providers.items
+    )
+
+
 def removal_message(label: str, outcome: RemovalOutcome) -> str:
     """Honest result text for a removal. It never says a key was deleted if the delete failed."""
     if outcome == "none":
@@ -184,6 +191,10 @@ class SettingsController:
         First save: if the configuration cannot be saved, the newly created
         credential is deleted, so no orphan key remains.
 
+        Shared reference (approved option B): if another connection uses the same
+        credential_ref, this connection gets a new reference instead, so the shared
+        credential is never written. See _replace_on_new_reference.
+
         Replacement (F1): the previous secret is read first. If it cannot be
         read, nothing is changed. If the configuration cannot be saved after the
         new key is written, the previous secret is written back under the same
@@ -210,6 +221,11 @@ class SettingsController:
             return
 
         ref = before.credential_ref
+        if _is_shared(providers, connection_id, ref):
+            # Approved (option B): the shared credential is never written. This
+            # connection gets its own reference; the other connections keep theirs.
+            self._replace_on_new_reference(providers, connection_id, secret)
+            return
         previous = self._read_previous(ref)
         updated = store_api_key(providers, connection_id, secret, self._credentials)
         try:
@@ -228,6 +244,35 @@ class SettingsController:
                 ) from None
             raise SetupError(
                 "The configuration could not be saved. The previous API key is still in use."
+            ) from None
+
+    def _replace_on_new_reference(
+        self, providers: ProvidersConfig, connection_id: str, secret: str
+    ) -> None:
+        """Replace the key of a connection whose credential_ref is shared (option B).
+
+        The connection is detached from the shared reference so that store_api_key
+        mints a new one. The shared credential is not read, written or deleted here.
+        If the configuration cannot be saved, only the newly created credential is
+        deleted; a failed delete is reported, never hidden.
+        """
+        detached = providers.model_copy(
+            update={
+                "items": [
+                    c.model_copy(update={"credential_ref": None}) if c.id == connection_id else c
+                    for c in providers.items
+                ]
+            }
+        )
+        updated = store_api_key(detached, connection_id, secret, self._credentials)
+        new_ref = next(c for c in updated.items if c.id == connection_id).credential_ref
+        try:
+            self._persist(updated)
+        except SetupError:
+            if new_ref is not None and not self._delete_quietly(new_ref):
+                raise SetupError(_CONFIG_FAILED_KEY_STILL_STORED) from None
+            raise SetupError(
+                "The configuration could not be saved, so the key was not kept."
             ) from None
 
     def _delete_quietly(self, ref: str) -> bool:

@@ -238,3 +238,162 @@ def test_first_save_rollback_delete_failure_is_reported_and_the_key_is_still_sto
     assert info.value.__cause__ is None  # no chained detail
     captured = capsys.readouterr()
     _no_secret_in(captured.out + captured.err)
+
+
+# -- Shared credential reference: replacement splits the connection (approved B) --
+
+SHARED_REF = "cred_" + "a" * 32
+OTHER = "other-conn"
+
+
+class _RecordingStore(InMemoryCredentialStore):
+    """Records every ref written, so a test can prove the shared ref was never written."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stored_refs: list[str] = []
+
+    def store(self, ref: str, secret: str) -> None:
+        self.stored_refs.append(ref)
+        super().store(ref, secret)
+
+
+def _shared_config(
+    tmp_path: Path, store: InMemoryCredentialStore, *, other_kind: str = "openai"
+) -> tuple[SettingsController, Path]:
+    """Connection OPENAI and OTHER reference one credential (hand-edited config)."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "items": [
+                        {
+                            "id": OPENAI,
+                            "kind": "openai",
+                            "label": "A",
+                            "credential_ref": SHARED_REF,
+                            "priority": 0,
+                            "models": [],
+                        },
+                        {
+                            "id": OTHER,
+                            "kind": other_kind,
+                            "label": "B",
+                            "credential_ref": SHARED_REF,
+                            "priority": 1,
+                            "models": [],
+                        },
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.store(SHARED_REF, KEY_OLD)
+    store.stored_refs.clear()  # only writes made by the operation under test are recorded
+    return SettingsController(path, CredentialService(store)), path
+
+
+def _refs_in_file(path: Path) -> dict[str, str]:
+    items = json.loads(path.read_text(encoding="utf-8"))["providers"]["items"]
+    return {item["id"]: item["credential_ref"] for item in items}
+
+
+def test_shared_reference_replacement_within_the_same_provider_keeps_the_other_key(
+    tmp_path: Path,
+) -> None:
+    store = _RecordingStore()
+    ctl, path = _shared_config(tmp_path, store, other_kind="openai")
+
+    ctl.replace_api_key(OPENAI, KEY_NEW)
+
+    refs = _refs_in_file(path)
+    assert refs[OTHER] == SHARED_REF
+    assert refs[OPENAI] != SHARED_REF  # the edited connection has its own reference
+    assert store.load(SHARED_REF) == KEY_OLD  # the other connection's key is untouched
+    assert store.load(refs[OPENAI]) == KEY_NEW
+    assert SHARED_REF not in store.stored_refs  # the shared credential was never written
+
+
+def test_shared_reference_replacement_across_providers_keeps_the_other_key(
+    tmp_path: Path,
+) -> None:
+    store = _RecordingStore()
+    # The other connection is a quarantined Anthropic connection (not routable here).
+    ctl, path = _shared_config(tmp_path, store, other_kind="anthropic")
+
+    ctl.replace_api_key(OPENAI, KEY_NEW)
+
+    refs = _refs_in_file(path)
+    assert refs[OTHER] == SHARED_REF
+    assert store.load(SHARED_REF) == KEY_OLD  # the other provider's key is not overwritten
+    assert store.load(refs[OPENAI]) == KEY_NEW
+    assert SHARED_REF not in store.stored_refs
+
+
+def test_config_save_failure_on_a_shared_reference_preserves_the_original_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _RecordingStore()
+    ctl, path = _shared_config(tmp_path, store)
+    before = path.read_bytes()
+
+    def refuse(*_: object, **__: object) -> None:
+        raise ConfigError("disk full")
+
+    monkeypatch.setattr(sc, "save_provider_items", refuse)
+    with pytest.raises(SetupError):
+        ctl.replace_api_key(OPENAI, KEY_NEW)
+
+    assert path.read_bytes() == before  # the configuration is unchanged
+    assert store.load(SHARED_REF) == KEY_OLD  # the original shared credential survives
+    assert store.list_refs() == [SHARED_REF]  # the newly created credential was deleted
+    assert SHARED_REF not in store.stored_refs  # never overwritten during the operation
+
+
+def test_failed_cleanup_of_the_new_credential_is_reported_accurately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _RecordingDeleteRaises(_RecordingStore):
+        def delete(self, ref: str) -> None:  # every delete fails: the new credential stays
+            raise CredentialError("injected delete failure", ref=ref)
+
+    store = _RecordingDeleteRaises()
+    ctl, path = _shared_config(tmp_path, store)
+    before = path.read_bytes()
+
+    def refuse(*_: object, **__: object) -> None:
+        raise ConfigError("disk full")
+
+    monkeypatch.setattr(sc, "save_provider_items", refuse)
+    with pytest.raises(SetupError) as info:
+        ctl.replace_api_key(OPENAI, KEY_NEW)
+
+    message = str(info.value)
+    assert "could not be deleted" in message
+    assert "may still be stored" in message
+    assert "was deleted" not in message
+    _no_secret_in(message)
+    assert path.read_bytes() == before
+    assert store.load(SHARED_REF) == KEY_OLD  # the original shared credential survives
+    assert len(store.list_refs()) == 2  # the new credential remains, and is reported as such
+
+
+def test_unshared_replacement_still_rotates_in_place_with_no_new_reference(
+    tmp_path: Path,
+) -> None:
+    store = _RecordingStore()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"app_name": "x"}), encoding="utf-8")
+    ctl = SettingsController(path, CredentialService(store))
+    ctl.add_provider("openai")
+    ctl.save_api_key(OPENAI, KEY_OLD)
+    ref = _ref(path)
+    store.stored_refs.clear()
+
+    ctl.replace_api_key(OPENAI, KEY_NEW)
+
+    assert _ref(path) == ref
+    assert store.stored_refs == [ref]  # rotated in place; no second reference created
+    assert store.list_refs() == [ref]
