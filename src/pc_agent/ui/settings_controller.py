@@ -115,28 +115,77 @@ class SettingsController:
     def save_api_key(self, connection_id: str, secret: str) -> None:
         """Store the key and reference it from the connection.
 
-        If the configuration cannot be saved after a new credential was
-        created, that new credential is deleted, so no orphan key remains.
+        First save: if the configuration cannot be saved, the newly created
+        credential is deleted, so no orphan key remains.
+
+        Replacement (F1): the previous secret is read first. If it cannot be
+        read, nothing is changed. If the configuration cannot be saved after the
+        new key is written, the previous secret is written back under the same
+        ref. The secret is held only in this call and is never logged or shown.
         """
         providers = self.load()
         before = next((c for c in providers.items if c.id == connection_id), None)
         if before is None:
             raise SetupError("unknown provider")
-        had_ref = before.credential_ref is not None
+        if before.credential_ref is None:
+            updated = store_api_key(providers, connection_id, secret, self._credentials)
+            new_ref = next(c for c in updated.items if c.id == connection_id).credential_ref
+            try:
+                self._persist(updated)
+            except SetupError:
+                if new_ref is not None:
+                    self._best_effort_delete(new_ref)
+                raise SetupError(
+                    "The configuration could not be saved, so the key was not kept."
+                ) from None
+            return
+
+        ref = before.credential_ref
+        previous = self._read_previous(ref)
         updated = store_api_key(providers, connection_id, secret, self._credentials)
-        new_ref = next(c for c in updated.items if c.id == connection_id).credential_ref
         try:
             self._persist(updated)
         except SetupError:
-            if not had_ref and new_ref is not None:
-                self._best_effort_delete(new_ref)
+            if not self._restore(ref, previous):
+                raise SetupError(
+                    "The configuration could not be saved, and the previous API key could "
+                    "not be restored. The new key is stored under the same reference. "
+                    "Re-enter the API key before use."
+                ) from None
+            if previous is None:
+                # There was no stored key before, so none is in use now.
+                raise SetupError(
+                    "The configuration could not be saved, so the key was not kept."
+                ) from None
             raise SetupError(
-                "The configuration could not be saved, so the key was not kept."
+                "The configuration could not be saved. The previous API key is still in use."
             ) from None
 
     def replace_api_key(self, connection_id: str, secret: str) -> None:
         """Same rule as first entry: validated, stored in place, ref unchanged."""
         self.save_api_key(connection_id, secret)
+
+    def _read_previous(self, ref: str) -> str | None:
+        """Read the current secret before replacing it. Refuses if it cannot be read."""
+        try:
+            return self._credentials.read(ref)
+        except CredentialError:
+            raise SetupError(
+                "The current API key could not be read from Windows Credential Manager. "
+                "Nothing was changed."
+            ) from None
+
+    def _restore(self, ref: str, previous: str | None) -> bool:
+        """Put the previous secret back under *ref*. Returns False if that fails."""
+        try:
+            if previous is None:
+                self._credentials.delete(ref)
+            else:
+                # Direct store write: a previous value is restored exactly as read.
+                self._credentials.store.store(ref, previous)
+        except CredentialError:
+            return False
+        return True
 
     def set_primary(self, connection_id: str) -> None:
         self._persist(set_primary(self.load(), connection_id))
