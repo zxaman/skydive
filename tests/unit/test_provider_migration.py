@@ -16,7 +16,6 @@ from pc_agent.config.settings import AppConfig, save_provider_items
 from pc_agent.errors import ConfigError
 from pc_agent.providers import migration
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig, primary_connection
-from pc_agent.providers.credentials import CredentialService
 from pc_agent.providers.migration import (
     MigrationError,
     backup_path_for,
@@ -306,20 +305,79 @@ def test_credential_refs_ids_and_labels_survive_migration(tmp_path: Path) -> Non
 # -- AC-1.8 no Credential Manager call during migration ---------------------------
 
 
+def _credential_surfaces() -> list[tuple[type, str]]:
+    """Every credential-store entry point that could be reached from migration.
+
+    Discovered from the classes themselves, so a new store or service method is
+    covered automatically. Only methods defined on the class are spied.
+    """
+    from pc_agent.providers import credentials as creds
+
+    stores = [creds.CredentialStore, *_all_subclasses(creds.CredentialStore)]
+    surfaces: list[tuple[type, str]] = []
+    for cls in stores:
+        for name in ("store", "load", "delete", "list_refs"):
+            if name in cls.__dict__:
+                surfaces.append((cls, name))
+    for name, value in vars(creds.CredentialService).items():
+        if not name.startswith("_") and callable(value):
+            surfaces.append((creds.CredentialService, name))
+    return surfaces
+
+
+def _all_subclasses(cls: type) -> list[type]:
+    found: list[type] = []
+    for sub in cls.__subclasses__():
+        found.append(sub)
+        found.extend(_all_subclasses(sub))
+    return found
+
+
 def test_migration_never_calls_the_credential_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """AC-1.8: migration, save and load never reach any credential-store operation.
+
+    Every store method and every CredentialService method is replaced by a spy
+    that records the call. The Windows API entry point is also blocked. No real
+    store is touched, so this test is safe on any machine.
+    """
+    from pc_agent.providers import credentials as creds
+
+    calls: list[str] = []
+
+    def _spy(label: str) -> Any:
+        def _record(*_args: object, **_kwargs: object) -> None:
+            calls.append(label)
+            raise AssertionError(f"credential operation during migration: {label}")
+
+        return _record
+
+    surfaces = _credential_surfaces()
+    assert surfaces, "no credential surfaces discovered; the spy would be vacuous"
+    for cls, name in surfaces:
+        monkeypatch.setattr(cls, name, _spy(f"{cls.__name__}.{name}"))
+    monkeypatch.setattr(creds, "_cred_api", _spy("_cred_api"))
+    monkeypatch.setattr(creds, "select_credential_store", _spy("select_credential_store"))
+
     path = tmp_path / "config.json"
-    _write(path, _doc({"items": [_conn("a", role="primary", selected_model="m")]}))
-
-    def _forbidden(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("credential store must not be called by migration")
-
-    for name in ("create", "rotate", "read", "delete"):
-        if hasattr(CredentialService, name):
-            monkeypatch.setattr(CredentialService, name, _forbidden)
+    _write(
+        path,
+        _doc(
+            {
+                "items": [
+                    _conn(
+                        "a", role="primary", selected_model="m", credential_ref="cred_" + "1" * 32
+                    ),
+                    _conn("b", role="secondary"),
+                ]
+            }
+        ),
+    )
     cfg = AppConfig.load(path)
     save_provider_items(cfg.providers.items, path)
+    AppConfig.load(path)
+    assert calls == []
 
 
 # -- AC-1.9 unknown keys are still rejected after migration ---------------------
