@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pc_agent.providers.catalog import ProviderSpec
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig, primary_connection
 from pc_agent.providers.setup import ConnectionTestResult, SetupError
 from pc_agent.ui.activity_state import (
@@ -38,6 +37,12 @@ from pc_agent.ui.activity_state import (
     connection_failed,
     idle,
     ready_or_idle,
+)
+from pc_agent.ui.provider_rows import (
+    UNAVAILABLE_IN_VERSION,
+    build_provider_rows,
+    find_spec,
+    quarantined_connection,
 )
 from pc_agent.ui.settings_controller import SettingsController
 
@@ -222,12 +227,12 @@ class SettingsDialog(QDialog):
     def _connection(self) -> ConnectionConfig | None:
         if self._selected_kind is None:
             return None
-        spec = self._spec(self._selected_kind)
+        spec = find_spec(self._selected_kind)
+        if spec is None:
+            # AC-5.4: a kind outside the catalogue has no actions. Every
+            # handler already returns when this is None.
+            return None
         return self._controller.connection_for(spec.default_connection_id)
-
-    @staticmethod
-    def _spec(kind: str) -> ProviderSpec:
-        return next(s for s in SettingsController.catalog() if s.kind == kind)
 
     def _show_message(self, text: str) -> None:
         self._message.setText(text)
@@ -255,25 +260,15 @@ class SettingsDialog(QDialog):
         if not self._config_readable():
             return
         config = self._current_config()
-        primary = primary_connection(config.items)
-        primary_kinds = {primary.kind} if primary is not None else set()
-        configured = {c.kind: c for c in config.items}
+        rows = build_provider_rows(SettingsController.catalog(), config.items)
         keep = self._selected_kind
         self._list.blockSignals(True)
         self._list.clear()
-        for spec in SettingsController.catalog():
-            if not spec.adapter_available:
-                status = "not available yet"
-            elif spec.kind in primary_kinds:
-                status = "primary"
-            elif spec.kind in configured:
-                status = "secondary"
-            else:
-                status = "not added"
-            item = QListWidgetItem(f"{spec.display_name}: {status}")
-            item.setData(Qt.ItemDataRole.UserRole, spec.kind)
+        for row in rows:
+            item = QListWidgetItem(f"{row.name}: {row.status}")
+            item.setData(Qt.ItemDataRole.UserRole, row.kind)
             self._list.addItem(item)
-            if spec.kind == keep:
+            if row.kind == keep:
                 self._list.setCurrentItem(item)
         if keep is None and self._list.count():
             self._list.setCurrentRow(0)
@@ -293,7 +288,10 @@ class SettingsDialog(QDialog):
     def _refresh_details(self) -> None:
         if self._selected_kind is None or not self._config_readable():
             return
-        spec = self._spec(self._selected_kind)
+        spec = find_spec(self._selected_kind)
+        if spec is None:
+            self._show_quarantined(self._selected_kind)
+            return
         conn = self._connection()
         self._name.setText(spec.display_name)
         self._message.setText("")
@@ -340,6 +338,19 @@ class SettingsDialog(QDialog):
             self._test_status.setText(f"Saved model: {conn.selected_model}.")
         else:
             self._test_status.setText("Not tested in this session.")
+
+    def _show_quarantined(self, kind: str) -> None:
+        """AC-5.4 details: the saved connection is kept but cannot be used or changed."""
+        saved = quarantined_connection(self._current_config().items, kind)
+        self._name.setText(saved.label if saved is not None and saved.label else kind)
+        self._message.setText("")
+        self._role.setText(f"Status: {UNAVAILABLE_IN_VERSION}")
+        self._notice.setText(
+            "This saved connection is kept in your settings, but this version cannot use it. "
+            "Nothing is sent to it, and its key is not shown."
+        )
+        self._set_configured_controls(visible=False)
+        self._add.setEnabled(False)
 
     def _set_configured_controls(self, *, visible: bool) -> None:
         for widget in (
