@@ -1,6 +1,6 @@
 # ADR-008: Cloud-first multi-provider LLM architecture
 
-- **Status:** Accepted — approved by the project owner (decision B2, 2026-12-29). Amendment A1 was owner-reviewed on 2026-12-30: A1-01, 05, 07, 09, 10, 12 and 13 approved; A1-11 circuit values provisional; A1-16 to A1-20 approved on 2026-12-30; the implementation plan awaits approval. See [docs/phase3/AMENDMENT-A1-multi-provider-failover.md](../phase3/AMENDMENT-A1-multi-provider-failover.md). No Accepted decision is changed by it. Numeric defaults in S0-09 §5 accepted as initial, tunable values; the 24-hour pricing-claim TTL must be reviewed against a confirmed provider pricing source before it is relied on for free-only billing decisions.
+- **Status:** Accepted. The acceptance is recorded as owner decision B2 on 2026-12-29 in `PROJECT_STATUS.md`; the original owner wording is not in this repository, and its scope is pending owner confirmation (see [OWNER-APPROVAL-PACKAGE](../phase3/OWNER-APPROVAL-PACKAGE.md)). Amendment A1 was owner-reviewed on 2026-12-30: A1-01, 05, 07, 09, 10, 12 and 13 approved; A1-11 circuit values provisional; A1-16 to A1-20 approved on 2026-12-30. A1-21 (switching requires confirmation) and the D7 change are not approved; see [D7 amendment proposal](ADR-008-D7-amendment-proposal.md). The implementation plan awaits approval. See [docs/phase3/AMENDMENT-A1-multi-provider-failover.md](../phase3/AMENDMENT-A1-multi-provider-failover.md). No Accepted decision is changed by these documents. Numeric defaults in S0-09 §5 are initial, tunable values; the 24-hour pricing-claim TTL must be checked against a confirmed provider pricing source before it is relied on.
 - **Date:** 2026-12-19
 - **Phase:** 3 — LLM Integration · Sprint 3.0 · task S0
 - **Extends:** ADR-002 (configuration & logging), ADR-003 (repository layout & dependency policy), ADR-006 (single-instance & lifecycle)
@@ -164,7 +164,7 @@ loading · prefix-resume of partial streams · any desktop task execution.
 
 ## References
 
-- [docs/phase3/README.md](../../phase3/README.md) — S0 document index
+- [docs/phase3/README.md](../phase3/README.md) — S0 document index
 - S0-01 … S0-10 specifications in `docs/phase3/`
 - Review provenance: three S0 architecture review rounds (assessment,
   challenge, security/reliability), all read-only; this ADR is their synthesis

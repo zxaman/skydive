@@ -1,6 +1,6 @@
 # S0-03 — Provider selection and fallback specification
 
-**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Specifies ADR-008 D6/D7/D10.
+**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D6/D7/D10.
 **[FACT]** = repository evidence · **[REC]** = proposal.
 
 ## 1. Candidate pipeline

@@ -1,6 +1,6 @@
 # S0-05 — SafeHTTPTransport security design
 
-**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Specifies ADR-008 D5
+**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D5
 (custom endpoints) and the transport security decisions from review round 3.
 **[FACT]** = repository evidence · **[REC]** = proposal.
 

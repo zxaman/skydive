@@ -1,6 +1,6 @@
 # S0-08 — Provider API normalization specification
 
-**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Specifies ADR-008 D4/D5.
+**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008 D4/D5.
 **[FACT]** = repository evidence · **[REC]** = proposal.
 
 ## 1. Goals

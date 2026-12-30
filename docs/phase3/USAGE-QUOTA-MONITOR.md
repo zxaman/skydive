@@ -196,7 +196,7 @@ Rules:
    request to another model, account or provider on its own.
 2. **Explicit confirmation** is required for quota exhaustion, billing changes and provider changes, even
    when automatic failover is enabled. **PROPOSED**: this is not yet an approved decision. It needs owner
-   approval (§11).
+   approval (§11, and the [D7 proposal](../adr/ADR-008-D7-amendment-proposal.md) for paid switching).
 3. **Outcome-unknown.** If the previous request's outcome is uncertain, Skydive does not retry and does
    not switch. It explains the uncertainty and waits for the user (A1 §6.3; S0-07 §3).
 4. **Free and paid alike.** The confirmation applies to free and paid alternatives.
@@ -275,18 +275,33 @@ Each must be re-verified at the start of its adapter's sprint.
 
 ---
 
-## 11. Owner decisions required
+## 11. Owner decisions required (remaining)
 
-1. **Usage monitor scope and sprint placement** (§9). PROPOSED.
-2. **Admin key (OpenAI) and management key (OpenRouter account balance).** Both optional, both separate
-   credentials. Do you accept them as optional, or should these reads be out of scope?
-3. **Threshold defaults** 70 / 80 / 90 / 100 (§6). PROPOSED.
-4. **Paid-candidate prompts.** ADR-008 D7 says failover to a higher-consent candidate is an **abort**,
-   never an automatic step-up. A possible change is to let the user confirm a higher-consent candidate
-   in the switching dialog (§8.3). That would change D7, so it is an ADR-level change. This document does
-   not make it. Do you want this option evaluated, or does D7 stay as written?
-5. **Automatic failover after transient errors** (see Amendment A1 §6.3). Should an automatic advance be
-   limited to the same provider and the same billing class?
-6. **Local storage format** for usage records (JSON-lines or SQLite). Affects WI-12 and the migration
-   plan.
-7. **Gemini Cloud Monitoring path.** Out of MVP scope. Confirm, or ask for a later item.
+Each item lists the recommendation and what follows from it. Nothing here is approved.
+
+1. **Scope and sprint placement (WI-12 to WI-19, §9).** *Recommend:* approve WI-12 to WI-16 for S2 and S4 as
+   proposed, WI-18 with S5, WI-19 with M5, and defer WI-17. *Consequence:* the monitor adds work in S2 and S4.
+   It has no dependency outside Phase 3 except the M5 orb placement.
+
+2. **Admin key (OpenAI) and management key (OpenRouter account balance).** *Recommend:* **not in the MVP.**
+   Both stay optional and are deferred (WI-17). No MVP feature requires them. The OpenAI admin key is a
+   high-privilege secret that must never ship. The OpenRouter per-key cap (`GET /api/v1/key`) needs no extra key.
+   *Consequence:* OpenAI spend and OpenRouter account balance show UNAVAILABLE in the MVP.
+
+3. **Threshold defaults 70 / 80 / 90 / 100 (§6).** *Recommend:* approve, with the bounds 50–100 and strictly
+   increasing. *Consequence:* the thresholds only produce notices. They never change routing, and they apply only
+   to verified metrics with a verified denominator.
+
+4. **Local storage format for usage records (WI-12).** *Recommend:* SQLite through Python's standard
+   `sqlite3` module. It is in the standard library, so it needs no new dependency. *Consequence:* transactional
+   writes and simple retention queries. A new file sits beside `config.json`, and the config migration is unaffected.
+   JSON-lines needs no library, but writes and queries are harder to make atomic.
+
+5. **Gemini Cloud Monitoring path.** *Recommend:* out of the MVP. It needs a Google Cloud project and service
+   credentials, which is too heavy for an ordinary user. *Consequence:* Gemini shows UNAVAILABLE for quota,
+   spend and headroom in the MVP.
+
+**Superseded in this document.** Former item 4 (paid-candidate prompts) and former item 5 (automatic failover
+after transient errors) are now decided by the ADR-008 D7 proposal (Q-D7-1 to Q-D7-6) and A1-21. The
+recommended answer under both is: no automatic advance, and a confirmation before every switch
+(see [D7 proposal](../adr/ADR-008-D7-amendment-proposal.md) and [plan §11](IMPLEMENTATION-PLAN-A1.md)).

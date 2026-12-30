@@ -27,7 +27,7 @@ PROJECT_STATUS = ROOT / "PROJECT_STATUS.md"
 #: in the Step P implementation (A1 §8.1) lands.
 OUT_OF_SCOPE_KINDS = {"anthropic"}
 
-VALID_REGISTER_STATUSES = ("APPROVED", "PROVISIONAL", "CLARIFIED", "APPLIED")
+VALID_REGISTER_STATUSES = ("APPROVED", "PROVISIONAL", "CLARIFIED", "APPLIED", "PENDING", "REVERTED")
 
 
 def _read(path: Path) -> str:
@@ -79,11 +79,15 @@ def test_adr_008_points_to_amendment_a1_without_changing_decisions() -> None:
 # --- S0 documents ------------------------------------------------------------------
 
 
-def test_no_s0_document_still_claims_draft() -> None:
-    offenders = [
-        p.name for p in sorted(S0_DIR.glob("S0-*.md")) if "Draft — awaiting approval" in _read(p)
-    ]
-    assert offenders == [], offenders
+def test_no_s0_document_claims_approval() -> None:
+    # S0 status is pending owner confirmation (A1-14). Every S0 header must read Draft,
+    # and none may claim the unconfirmed "Approved (decision B2" wording.
+    s0_files = sorted(S0_DIR.glob("S0-*.md"))
+    assert len(s0_files) == 10, [p.name for p in s0_files]
+    missing = [p.name for p in s0_files if "Draft — awaiting approval" not in _read(p)]
+    claimed = [p.name for p in s0_files if "Approved (decision B2" in _read(p)]
+    assert missing == [], missing
+    assert claimed == [], claimed
 
 
 def test_sprint_plan_row_s0_matches_adr_status() -> None:
@@ -285,3 +289,53 @@ def test_usage_monitor_is_linked_from_the_plan_and_amendment() -> None:
     plan = S0_DIR / "IMPLEMENTATION-PLAN-A1.md"
     assert "USAGE-QUOTA-MONITOR.md" in _read(plan)
     assert "## 13. Usage & Quota Monitor work items (proposed)" in _read(plan)
+
+
+# --- ADR-008 D7 proposal and owner approval package (A1-21, A1-14, A1-15) ----------
+
+D7_PROPOSAL = ROOT / "docs" / "adr" / "ADR-008-D7-amendment-proposal.md"
+OWNER_PACKAGE = S0_DIR / "OWNER-APPROVAL-PACKAGE.md"
+
+
+def test_d7_proposal_is_marked_proposed_not_approved() -> None:
+    text = _read(D7_PROPOSAL)
+    assert "**Status: PROPOSED. NOT APPROVED.**" in text
+    assert "Status: Approved" not in text
+    assert "Ask for explicit user confirmation" not in text or "never" in text.lower()
+
+
+def test_d7_proposal_keeps_outcome_unknown_halt_and_no_silent_switch() -> None:
+    text = _read(D7_PROPOSAL)
+    assert "`outcome_unknown` never triggers a retry, a switch or a failover" in text
+    assert "no automatic acceptance" in text
+    assert "The default action in the confirmation is **Stop**" in text
+
+
+def test_adr_008_status_is_recorded_with_pending_scope() -> None:
+    text = _read(ROOT / "docs" / "adr" / "ADR-008-cloud-first-multi-provider-llm-architecture.md")
+    status_line = next(line for line in text.splitlines() if line.startswith("- **Status:**"))
+    assert status_line.startswith("- **Status:** Accepted")
+    assert "scope is pending owner confirmation" in status_line
+    assert "D7 proposal" in status_line or "ADR-008-D7-amendment-proposal" in status_line
+
+
+def test_a1_21_is_pending_and_section_6_3_is_under_review() -> None:
+    row = {r[0]: r for r in _register_rows()}["A1-21"]
+    assert "PENDING" in row[3], row
+    assert "APPROVED" not in row[3], row
+    text = _flat(AMENDMENT)
+    assert "Under owner review (A1-21, not approved)" in text
+
+
+def test_owner_package_lists_each_decision_and_approves_nothing() -> None:
+    text = _read(OWNER_PACKAGE)
+    assert "Nothing in this package is approved." in text
+    for n in range(1, 19):
+        assert f"**OD-{n:02d}**" in text, f"OD-{n:02d} missing"
+    assert "No implementation code" in text
+
+
+def test_plan_points_to_the_d7_proposal_and_keeps_plan_only_status() -> None:
+    plan = _read(S0_DIR / "IMPLEMENTATION-PLAN-A1.md")
+    assert "PLAN ONLY" in plan
+    assert "ADR-008-D7-amendment-proposal.md" in plan

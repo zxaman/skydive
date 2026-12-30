@@ -1,6 +1,6 @@
 # S0-09 — Phase 3 sprint plan with dependencies
 
-**Status: Approved (decision B2, 2026-12-29).** Numeric defaults in §5 item 1 accepted as initial, tunable values. · Phase 3 S0 · Specifies ADR-008
+**Status: Draft — awaiting approval.** · Phase 3 S0 · Specifies ADR-008
 execution sequence. **No sprint below has started; S1 must not begin until
 this S0 set is explicitly approved.**
 
@@ -8,7 +8,7 @@ this S0 set is explicitly approved.**
 
 | Sprint | Scope | Depends on | Exit gates |
 |---|---|---|---|
-| **S0** | This documentation set + ADR-008 (`Accepted`, B2) + review | — | Docs reviewed; **no code** |
+| **S0** | This documentation set + ADR-008 (`Accepted`) + review | — | Docs reviewed; **no code** |
 | **S1** | Config schema (`ProvidersConfig`, S0-01) · adapter registry + quarantine · error taxonomy (`providers/errors.py`) · credential stores + redaction processor + pre-flight (S0-06) · URL validator + flag ladder + import stripping (S0-05) · capability records + pre-flight filter interface (S0-02) · `RequestCheckpoint` types (S0-07) · status vocabulary (S0-04) · durable billing-safety state mechanism decision (S0-04 §8: dispatch markers, outcome receipts, freeze records) | S0 approved | ruff · mypy native+win32 · compileall · focused + full pytest · Windows CredMan smoke |
 | **S2** | `SafeHTTPTransport` (R1/R2/R5, timeouts, size caps, **client pool with bounded lifecycle/concurrency**, S0-05 §5) · **IP pinning (TLS-preserving) — prerequisite for custom-endpoint enablement (S0-05 §3)** · canonical types (S0-08) · `outcome_unknown` classification (S0-07) · OpenAI adapter profile + mock-transport harness · classifier skeleton | S1 | Gates + transport security unit matrix (S0-05 §8) + pinning TLS assertions |
 | **S3** | Gemini native adapter · `list_models` discovery + cache (S0-02 §4) · capability index build | S2 | Gates + Gemini round-trip contract suite |

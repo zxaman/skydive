@@ -70,13 +70,14 @@ evidence) · **APPLIED** (documentation correction made).
 | A1-11b | Authentication circuit | `AuthError` stays blocked until the credential is replaced or explicitly revalidated. No timer. | APPROVED |
 | A1-12 | Provider detection | Best-effort. Prefixes suggest, never decide. No network request just to identify a key. Never log or echo a key. | APPROVED |
 | A1-13 | Key destination | A key is **never sent to a provider the user did not select**. | APPROVED |
-| A1-14 | Draft headers | S0-01…S0-08 and S0-10 headers corrected to Approved (B2). | APPLIED |
-| A1-15 | ADR-008 status in S0-09 | Corrected to `Accepted`. | APPLIED |
+| A1-14 | S0 headers | The S0 headers had been changed to "Approved (B2)" without owner acknowledgement. Reverted to "Draft — awaiting approval" on 2026-12-30. S0 status is pending owner confirmation. | REVERTED, PENDING OWNER |
+| A1-15 | ADR-008 status in S0-09 | Row S0 reads ADR-008 `Accepted`, per the owner's standing constraint. The B2 provenance is pending owner confirmation (A1-14). | APPLIED, PENDING OWNER |
 | A1-16 | Multiple models per connection | Approved. `routing_models` lists several models under one connection. Connection identity (`id`, credential ref) is kept separate from each model identity. | APPROVED |
 | A1-17 | Context overflow | Approved. Advance **only** to a candidate with a larger known context window **and** that satisfies every other capability and billing restriction. Otherwise surface the error. | APPROVED |
 | A1-18 | OpenRouter provider-side fallback | Approved. Disable OpenRouter's provider-side fallback **per request** (`provider.allow_fallbacks = false`, verified below). Skydive keeps control of candidate selection and failover. | APPROVED |
 | A1-19 | Retries with failover disabled | Approved. Safe same-connection retries follow the failure policy. No other connection or provider may be selected while failover is disabled. **An `outcome_unknown` request is never retried.** | APPROVED |
 | A1-20 | Configuration migration | Approved with safeguards (§7): backup before the first migration save; never overwrite a backup; verify the backup before touching the original; preserve credential refs; convert legacy `role` into priority before strict validation; idempotent; on failure keep the original and report. | APPROVED |
+| A1-21 | Switching requires explicit confirmation (owner product decision, 2026-12-30) | Skydive may use free and paid models. No model, connection or provider switch happens without an explicit user confirmation that discloses known pricing, or that pricing is unknown. Ask before any switch, whether free or paid. `outcome_unknown` never triggers a retry or a switch. If no acceptable alternative exists, stop and explain. Would supersede the automatic-advance rows in §6.3 and the automatic advance in A1-07, A1-17 and A1-19 if approved. **Not approved.** See [ADR-008 D7 amendment proposal](../adr/ADR-008-D7-amendment-proposal.md). | PENDING OWNER |
 
 ### 3.1 A1-18 verification
 
@@ -208,6 +209,8 @@ Follows S0-03 §4 with these approved changes:
 | `ContextTooLargeError` | Advance only to a candidate with a larger known window **and** that passes all other capability and billing gates; otherwise surface. | A1-17 |
 | `outcome_unknown = True` | **Halt the whole logical request.** No retry, no advance. | S0-03 §5, S0-07 §3 |
 | `ContentFilterError`, `ModelUnavailableError`, `UnexpectedRedirectError`, billing `402`, paid-feature and credit-spend errors | No advance. | S0-03 §4 |
+
+**Under owner review (A1-21, not approved).** The owner's 2026-12-30 product decision requires explicit user confirmation before any switch. The automatic-advance rows above (`AuthError` advance, `ContextTooLargeError` advance, and automatic advance after failures when failover is enabled) conflict with that decision. They are not approved for implementation until A1-21 is decided.
 
 Billing and capability gates run before every attempt, in both modes. Under `free_only`, paid or
 unknown candidates are excluded before ordering (S0-04 P3). A failover never raises the

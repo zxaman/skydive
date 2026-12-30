@@ -13,7 +13,9 @@ Constraints that apply to every work item:
 - User-supplied keys. Requests go directly from the PC to the selected provider.
 - No key is sent to an unselected provider.
 - `outcome_unknown` halts the entire logical request.
-- No paid fallback under free-only billing.
+- No switch of model, connection or provider without explicit user confirmation (owner product decision
+  2026-12-30; A1-21, **pending owner approval** — see [D7 proposal](../adr/ADR-008-D7-amendment-proposal.md)).
+  Until that is approved, the accepted D7 rule applies: no paid fallback under `free_only`.
 - Ollama and local LLMs excluded (ADR-008 D1).
 - Microphone stays Phase 8 and disabled.
 - Provider readiness is never confused with task execution (`Running` is reserved for M4).
@@ -386,8 +388,11 @@ times out after send.
 
 ### WI-9 — Billing, capability and security enforcement
 
-**Goal:** no paid fallback under free-only billing, no capability bypass, and no key sent to an
-unselected provider.
+**Goal:** no switch without explicit confirmation, billing disclosure, no capability bypass, and no key
+sent to an unselected provider. The billing part follows the accepted D7 until the D7 proposal is decided:
+- *If D7 is unchanged:* exclusion of paid candidates under `free_only` (below).
+- *If the D7 proposal is approved:* the gate becomes a disclosure and confirmation step (the `billing.py`
+  eligibility labels, the confirmation dialog in WI-18, and tests that a switch without confirmation sends nothing).
 
 **Files (expected):**
 - **Billing:** S0-04 gate logic does not exist yet. It is a new module, `providers/billing.py`
@@ -402,12 +407,14 @@ unselected provider.
   connection A's key to connection B's host.
 - **Egress assertion:** S0-04 P4, as the last check before dispatch.
 
-**Dependencies:** S0-04 owner decision on the open question in §11 (free-only eligibility for a
-provider with no verifiable zero-spend evidence). WI-6.
+**Dependencies:** D7 decision (plan §11 items 1 and 5; ADR-008 D7 proposal Q-D7-1 to Q-D7-6). WI-6.
 
 **Acceptance criteria:**
-- AC-9.1 Under `free_only`, a candidate without reliable zero-spend evidence is excluded before
-  ordering (P3). Mutation test: remove the filter, and the paid-candidate test fails.
+- AC-9.1 *(current D7)* Under `free_only`, a candidate without reliable zero-spend evidence is excluded
+  before ordering (P3). Mutation test: remove the filter, and the paid-candidate test fails.
+- AC-9.1a *(if D7 proposal approved)* No request is sent to a candidate other than the selected one unless
+  the user confirmed that exact candidate. Mutation test: remove the confirmation check, and the test fails.
+  A candidate with unknown pricing is labelled "unknown — may incur charges", never "free".
 - AC-9.2 No failover, and no retry, ever raises a request's `billing_consent`.
 - AC-9.3 Capability: a candidate lacking a required capability is excluded before ordering.
 - AC-9.4 Key destination: connection A's key is never sent to connection B's host (test with a fake
@@ -623,20 +630,24 @@ Results are recorded in the PR for each step, separately from agent results.
 
 ## 11. Unresolved questions (owner decision needed)
 
-1. **Free-only eligibility (blocking for S4).** S0-04 requires reliable evidence that a request
-   cannot incur a charge. For OpenAI, Gemini, Groq and OpenRouter, the evidence may not be
-   available. If none qualifies, no candidate is routable under `free_only`, and nothing can be sent
-   for a real task. Options: (a) keep the strict rule and accept that real routing waits for
-   verified evidence; (b) allow a user-attested or account-scoped spend cap as explicit consent. D7 and S0-04 forbid
-   this today (user attestation never qualifies; positive spend caps always block). Choosing (b)
-   would be an ADR-level change that needs your explicit approval. The plan does **not** choose (b).
+1. **D7 — switching and billing (blocking for S4 and S5).** The owner's 2026-12-30 product decision (free
+   and paid models allowed; explicit confirmation before any switch) conflicts with the accepted D7. Decide
+   the D7 proposal, [ADR-008-D7-amendment-proposal.md](../adr/ADR-008-D7-amendment-proposal.md), items
+   Q-D7-1 to Q-D7-6. Until decided, the accepted D7 applies and no paid candidate is routable under
+   `free_only`. The plan does **not** choose the proposal.
 2. **Multiple accounts for one provider (WI-2).** Confirm this is acceptable under each provider's
    terms of use.
 3. **Model routing as the connection's model list (WI-3).** Confirm that custom model ids are
    allowed and that they fail with `ModelUnavailableError`, with no failover.
 4. **Branch and PR for implementation.** Continue on `arena/83f5be34-skydive`, or use a new branch
    and PR for S1.1. PR #18 remains unmerged. Your call, since I may not create a duplicate PR.
-5. **Owner-run live checks.** Confirm you will run the §10 step 7 check for each provider, with your
+5. **Automatic advance versus confirmation (A1-21).** Approve or reject the replacement of automatic
+   advance in A1 §6.3 with a user confirmation. This is part of item 1 and is listed separately so it can be
+   decided on its own.
+6. **S0 document status and the B2 record.** Confirm whether the S0 documents are approved, and confirm the
+   scope of the 2026-12-29 B2 record in `PROJECT_STATUS.md`. The S0 headers now read "Draft — awaiting
+   approval" (reverted 2026-12-30). Blocking for S1.2 only if you require S0 to be approved first.
+7. **Owner-run live checks.** Confirm you will run the §10 step 7 check for each provider, with your
    own key, after its adapter lands.
 
 ---
@@ -669,6 +680,7 @@ Please approve, or amend, in writing:
 - The work items WI-1 to WI-11 and their sprint placement (§3).
 - The usage monitor work items WI-12 to WI-19 (§13), or defer them to a later sprint.
 - The two proposed sub-steps S1.1 and S1.2.
-- The answers to §11 items 1 to 5. Item 1 blocks S4.
+- The answers to §11 items 1 to 7. Items 1 and 5 block S4 and S5. Item 6 blocks nothing in S1.1 and may
+  be deferred. Item 7 blocks the owner-run checks only.
 
 **No implementation code will be written until you approve this plan.**

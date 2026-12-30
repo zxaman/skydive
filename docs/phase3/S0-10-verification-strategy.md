@@ -1,6 +1,6 @@
 # S0-10 — Verification strategy and acceptance criteria
 
-**Status: Approved (decision B2, 2026-12-29).** See [Amendment A1](AMENDMENT-A1-multi-provider-failover.md) for proposed changes that are not yet approved. · Phase 3 S0 · Supports ADR-008
+**Status: Draft — awaiting approval.** · Phase 3 S0 · Supports ADR-008
 verification obligations. **[FACT]** = current repository practice ·
 **[REC]** = Phase 3 additions.
 
