@@ -309,8 +309,8 @@ def test_d7_proposal_is_marked_proposed_not_approved() -> None:
 def test_d7_proposal_keeps_outcome_unknown_halt_and_no_silent_switch() -> None:
     text = _read(D7_PROPOSAL)
     assert "`outcome_unknown` never triggers a retry, a switch or a failover" in text
-    assert "no automatic acceptance" in text
-    assert "The default action in the confirmation is **Stop**" in text
+    assert "There is no automatic acceptance" in text
+    assert "The default action is **Stop**" in text
 
 
 def test_adr_008_status_separates_d1_to_d10_from_the_d7_proposal() -> None:
@@ -321,7 +321,7 @@ def test_adr_008_status_separates_d1_to_d10_from_the_d7_proposal() -> None:
     assert "not verifiable in this repository" in status_block
     assert "is an unverified record" in status_block
     assert "**not** used here as the basis for any approval" in status_block
-    assert "**D7 amendment:** **PROPOSED, NOT APPROVED.**" in status_block
+    assert "**D6(b) and D7 amendment:** **PROPOSED, NOT APPROVED.**" in status_block
     assert "ADR-008-D7-amendment-proposal.md" in status_block
     # The unverified B2 record is named, but it is not presented as the approval basis.
     assert "B2" in status_block and "not** used here as the basis" in status_block
@@ -338,7 +338,7 @@ def test_a1_21_is_pending_and_section_6_3_is_under_review() -> None:
 def test_owner_package_lists_each_decision_and_approves_nothing() -> None:
     text = _read(OWNER_PACKAGE)
     assert "Nothing in this package is approved." in text
-    for n in range(1, 19):
+    for n in range(1, 24):
         assert f"**OD-{n:02d}**" in text, f"OD-{n:02d} missing"
     assert "No implementation code" in text
 
@@ -353,18 +353,72 @@ def test_plan_traceability_covers_every_product_requirement() -> None:
     # Owner instruction (2026-12-30): confirm the plan preserves each product requirement.
     plan = _read(S0_DIR / "IMPLEMENTATION-PLAN-A1.md")
     assert "## 0. Product requirement traceability" in plan
-    for n in range(1, 17):
+    for n in range(1, 21):
         assert f"| R{n} |" in plan, f"R{n} missing from the plan traceability table"
     for phrase in ("Push-to-Talk", "multilingual", "Written AI responses only", "outcome_unknown"):
-        assert phrase in plan, phrase
+        assert phrase.lower() in plan.lower(), phrase
 
 
 def test_owner_package_has_complete_decision_table() -> None:
     text = _read(OWNER_PACKAGE)
     rows = [line for line in text.splitlines() if line.startswith("| **OD-")]
-    assert len(rows) == 18, len(rows)
+    assert len(rows) == 23, len(rows)
     for line in rows:
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         assert len(cells) == 7, (len(cells), line[:80])
         assert all(cells[1:]), line[:80]
-    assert "| Q-A |" in text
+    assert "**Q-A**" in text
+
+
+# --- D6(b), voice and roadmap proposals (2026-12-30; all PROPOSED) -----------------
+
+VOICE_PROPOSAL = ROOT / "docs" / "roadmap" / "VOICE-PUSH-TO-TALK-PROPOSAL.md"
+README = ROOT / "README.md"
+
+
+def test_voice_proposal_is_proposed_and_excludes_tts_and_continuous_listening() -> None:
+    text = _flat(VOICE_PROPOSAL)
+    assert "**Status: PROPOSED. NOT APPROVED.**" in text
+    assert "**No TTS**" in text
+    assert "**No continuous microphone listening.**" in text
+    assert "**No automatic reopening**" in text
+    assert "Capture stops before any AI processing" in text
+
+
+def test_voice_proposal_places_push_to_talk_in_m5b_between_m5_and_m6() -> None:
+    text = _flat(VOICE_PROPOSAL)
+    assert "M5b — Voice input (Push-to-Talk)" in text
+    assert "between **M5**" in text and "**M6**" in text
+
+
+def test_readme_shows_voice_as_a_proposal_and_drops_tts_from_the_phase_tree() -> None:
+    text = _flat(README)
+    assert "voice/             # STT/VAD/TTS (Phase 8)" not in text
+    assert "**Proposed, not approved:** a voice input milestone, **M5b" in text
+
+
+def test_project_status_marks_m5b_as_not_approved() -> None:
+    text = _read(PROJECT_STATUS)
+    assert "Proposed M5b" in text
+    assert "Proposed — not approved (OD-19 to OD-21)" in text
+
+
+def test_selected_model_stays_active_rule_is_in_the_d6b_proposal() -> None:
+    text = _flat(D7_PROPOSAL)
+    assert "The user-selected connection and model remain active" in text
+    assert "Mode (b) never changes the active model, connection or provider" in text
+    assert "The request does not continue on a candidate until the user confirms" in text
+
+
+def test_amendment_failover_rows_are_proposals_not_automatic_advances() -> None:
+    text = _flat(AMENDMENT)
+    assert "**Propose** another configured connection; the user confirms (A1-21)" in text
+    assert "**Propose** only a candidate with a larger known window" in text
+    assert "FO-12" in text and "FO-13" in text
+
+
+def test_usage_storage_is_recorded_as_a_proposed_sqlite_decision() -> None:
+    text = _read(S0_DIR / "USAGE-QUOTA-MONITOR.md")
+    assert "Local SQLite" in text
+    assert "proposed decision OD-16" in text
+    assert "open item" not in text

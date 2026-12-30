@@ -77,7 +77,7 @@ evidence) · **APPLIED** (documentation correction made).
 | A1-18 | OpenRouter provider-side fallback | Approved. Disable OpenRouter's provider-side fallback **per request** (`provider.allow_fallbacks = false`, verified below). Skydive keeps control of candidate selection and failover. | APPROVED |
 | A1-19 | Retries with failover disabled | Approved. Safe same-connection retries follow the failure policy. No other connection or provider may be selected while failover is disabled. **An `outcome_unknown` request is never retried.** | APPROVED |
 | A1-20 | Configuration migration | Approved with safeguards (§7): backup before the first migration save; never overwrite a backup; verify the backup before touching the original; preserve credential refs; convert legacy `role` into priority before strict validation; idempotent; on failure keep the original and report. | APPROVED |
-| A1-21 | Switching requires explicit confirmation (owner product decision, 2026-12-30) | Skydive may use free and paid models. No model, connection or provider switch happens without an explicit user confirmation that discloses known pricing, or that pricing is unknown. Ask before any switch, whether free or paid. `outcome_unknown` never triggers a retry or a switch. If no acceptable alternative exists, stop and explain. Would supersede the automatic-advance rows in §6.3 and the automatic advance in A1-07, A1-17 and A1-19 if approved. **Not approved.** See [ADR-008 D7 amendment proposal](../adr/ADR-008-D7-amendment-proposal.md). | PENDING OWNER |
+| A1-21 | Switching requires explicit confirmation (owner product decision, 2026-12-30) | The user-selected model, connection and provider stay active. Skydive may use free and paid models. No model, connection or provider changes without explicit user confirmation that discloses known pricing, or that pricing is unknown. Automatic failover and automatic selection (ADR-008 D6(b)) produce **proposals**; they cannot bypass confirmation. `outcome_unknown` never triggers a retry or a switch. If no acceptable alternative exists, stop and explain. Would supersede the automatic-advance wording in §6.3, A1-07, A1-17 and A1-19 if approved. **Proposed, not approved.** See [ADR-008 D6(b) and D7 amendment proposal](../adr/ADR-008-D7-amendment-proposal.md) (OD-04, OD-07). | PENDING OWNER |
 
 ### 3.1 A1-18 verification
 
@@ -199,16 +199,18 @@ Candidate = (connection.id, model_id)                          what routing orde
 
 ### 6.3 When enabled (after S5)
 
-Follows S0-03 §4 with these approved changes:
+Follows S0-03 §4 with these approved changes. Where the table says "propose", the proposed (not yet approved) behaviour is a user confirmation before any attempt on another candidate.
 
 | Outcome | Action | Source |
 |---|---|---|
 | `UserCancelled` | **Abort immediately.** No retry, advance or circuit change. | A1-10 |
-| `AuthError` (401/403) | Connection circuit stays open until the credential is replaced or revalidated. Advance to another configured connection is allowed. | A1-11b |
+| `AuthError` (401/403) | Connection circuit stays open until the credential is replaced or revalidated. **Propose** another configured connection; the user confirms (A1-21). | A1-11b |
 | `InvalidRequestError`, permanent (not window-dependent) | Surface. No advance. | S0-03 / S0-08 |
-| `ContextTooLargeError` | Advance only to a candidate with a larger known window **and** that passes all other capability and billing gates; otherwise surface. | A1-17 |
+| `ContextTooLargeError` | **Propose** only a candidate with a larger known window **and** that passes all other capability and billing gates; the user confirms. Otherwise surface. | A1-17, A1-21 |
 | `outcome_unknown = True` | **Halt the whole logical request.** No retry, no advance. | S0-03 §5, S0-07 §3 |
 | `ContentFilterError`, `ModelUnavailableError`, `UnexpectedRedirectError`, billing `402`, paid-feature and credit-spend errors | No advance. | S0-03 §4 |
+
+**Enabled-mode rule (proposed under A1-21, not approved).** When failover is enabled, an eligible failure produces a **ranked proposal** of alternatives immediately. The request does not continue on any candidate until the user confirms that candidate. Stop is the default. The active selection stays unchanged until then (ADR-008 D6(b) proposal, §4).
 
 **Under owner review (A1-21, not approved).** The owner's 2026-12-30 product decision requires explicit user confirmation before any switch. The automatic-advance rows above (`AuthError` advance, `ContextTooLargeError` advance, and automatic advance after failures when failover is enabled) conflict with that decision. They are not approved for implementation until A1-21 is decided.
 
@@ -236,7 +238,7 @@ error_kind, http_status)`. It never contains prompt content, keys or raw provide
   connection is attempted. (Testable from S4 once the pipeline exists.)
 - **FO-2** Each row of §6.3 has a fixture asserting its action. Mutating a no-advance class to
   "advance" fails the matrix.
-- **FO-3** A failover never reaches a candidate excluded by a billing or capability gate.
+- **FO-3** A failover proposal never includes a candidate excluded by a billing or capability gate, and no attempt starts on a candidate the user has not confirmed (A1-21, proposed).
 - **FO-4** `outcome_unknown = True` produces exactly one physical request in total, across all
   connections and both modes.
 - **FO-5** Partial streamed output is never returned as a completed response (S0-07).
@@ -246,8 +248,10 @@ error_kind, http_status)`. It never contains prompt content, keys or raw provide
 - **FO-9** With the engine absent, the UI shows the setting as "saved, not yet active".
 - **FO-10** Every OpenRouter request body contains `provider.allow_fallbacks = false` and exactly
   one model (A1-18).
-- **FO-11** A context-overflow advance is refused when the next candidate has an unknown or
-  smaller window, or fails a billing or capability gate (A1-17).
+- **FO-11** A context-overflow proposal is withheld when the next candidate has an unknown or
+  smaller window, or fails a billing or capability gate (A1-17). Proposed under A1-21.
+- **FO-12** (proposed, A1-21) With failover enabled, an eligible failure yields a proposal and zero attempts on other candidates until the user confirms. Mutation test: remove the confirmation check, and the test fails.
+- **FO-13** (proposed, A1-21) The active selection is unchanged by priority, health or circuit changes until the user confirms a switch (ADR-008 D6(b) proposal, rule 1).
 
 ---
 
@@ -357,11 +361,14 @@ dependencies, acceptance criteria, tests, risks, rollback and sprint placement f
 
 ---
 
-## 9. Microphone (unchanged)
+## 9. Microphone (unchanged in Phase 3)
 
-Voice input is **Phase 8 — Voice intelligence**. ADR-008 D9 names microphone capture a future local
-component. The control stays disabled with an accurate explanation. No capture, permission, device,
+The microphone control stays disabled in Phase 3, with an accurate explanation. No capture, permission, device,
 VAD or speech code, and no speech dependency is added in Phase 3.
+
+Voice input is a **proposed** milestone, M5b (Push-to-Talk, multilingual speech-to-text, written responses only),
+placed after M4 and M5. It is not approved. See `docs/roadmap/VOICE-PUSH-TO-TALK-PROPOSAL.md`. Earlier roadmap text placed
+voice in Phase 8. That text is under review (OD-22).
 
 ---
 

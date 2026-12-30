@@ -14,10 +14,11 @@ Constraints that apply to every work item:
 - No key is sent to an unselected provider.
 - `outcome_unknown` halts the entire logical request.
 - No switch of model, connection or provider without explicit user confirmation (owner product decision
-  2026-12-30; A1-21, **pending owner approval** — see [D7 proposal](../adr/ADR-008-D7-amendment-proposal.md)).
-  Until that is approved, the accepted D7 rule applies: no paid fallback under `free_only`.
+  2026-12-30; A1-21, **pending owner approval** — see [D6(b) and D7 proposal](../adr/ADR-008-D7-amendment-proposal.md)).
+  The user-selected model stays active. Automatic selection and failover produce proposals only.
+  Until that is approved, the accepted D6 and D7 text applies.
 - Ollama and local LLMs excluded (ADR-008 D1).
-- Microphone stays Phase 8 and disabled.
+- Microphone stays disabled in Phase 3. Voice input is a **proposed** milestone M5b (not approved); see `docs/roadmap/VOICE-PUSH-TO-TALK-PROPOSAL.md`.
 - Provider readiness is never confused with task execution (`Running` is reserved for M4).
 - The Phase 3 request-continuity boundary (S0-07) and the Phase 4+ task-continuity boundary are not blurred.
 
@@ -34,9 +35,9 @@ Each product requirement from the owner's instructions, and where this plan or t
 | R2 | User-owned provider API keys, sent directly from the PC | Plan constraints; A1-13; WI-9 key destination; ADR-008 D2 | Phase 3 | Preserved |
 | R3 | No mandatory Skydive backend, account or cloud database | Plan constraints; ADR-008 D1; rollback §7 (local files only); usage design §2 (local records) | All phases | Preserved. Usage records are local (WI-12) |
 | R4 | Text input | Current app and README vision ("text or voice") | Phase 3 onward | Preserved |
-| R5 | Multilingual voice input (README vision: English, Hindi, Hinglish) | README line 9. Phase 8 lists STT (Faster-Whisper) | Phase 8 | **Gap.** The microphone stays disabled (§10). Multilingual speech is not in Phase 3. Any audio or speech dependency needs separate approval (Q-A) |
-| R6 | Push-to-Talk voice input | **Not in the repository before this round.** Phase 8 names VAD and wake word, not Push-to-Talk | Phase 8 (proposed) | **Gap.** Owner decision Q-A |
-| R7 | Written AI responses only | Phase 3 has no speech output in plan scope (§10). Phase 8 roadmap includes TTS | Phase 3: written only | **Partly preserved.** Phase 8 TTS conflicts with "written only" unless the owner says otherwise (Q-A) |
+| R5 | Multilingual voice input (English, Hindi, Hinglish) | README vision; Phase 8 STT candidate. **Proposed milestone M5b** (`docs/roadmap/VOICE-PUSH-TO-TALK-PROPOSAL.md`): local speech recognition, language accuracy measured on owner samples (V7) | M5b (proposed) | **Proposed, not approved** (OD-19 to OD-21). Microphone disabled in Phase 3 (§10) |
+| R6 | Push-to-Talk voice input | Proposed M5b, after M4 (Brain) and M5 (panel). Capture only while the control is held; closed before AI processing; never reopened automatically (proposal §3) | M5b (proposed) | **Proposed, not approved** (OD-19, OD-20) |
+| R7 | Written AI responses only | Proposal excludes TTS, spoken responses, wake word and interruption from product scope (OD-20, OD-22) | All phases | **Preserved as a proposal.** The Phase 8 roadmap text still lists TTS until OD-22 is decided |
 | R8 | Screen observation | Roadmap Phase 6 (visual intelligence); ADR-008 D9 (screen capture is a future local component) | Phase 6 | Preserved as later scope. Not in Phase 3 |
 | R9 | Mouse and keyboard interaction | Roadmap Phase 5; ADR-008 D9 | Phase 5 | Preserved as later scope. Not in Phase 3 |
 | R10 | Task execution | Roadmap Phase 5 and Phase 9; ADR-008 D10 (Phase 3 is request continuity only, S0-07) | Phases 4, 5, 9 | Preserved. Phase 3 never executes desktop tasks |
@@ -44,12 +45,15 @@ Each product requirement from the owner's instructions, and where this plan or t
 | R12 | Application and browser interaction | Roadmap Phase 7 | Phase 7 | Preserved as later scope |
 | R13 | Error handling and recovery for tasks | Roadmap Phase 9 (retries, cancellation). Phase 3 request-level recovery: S0-03, S0-07 | Phases 3, 9 | Preserved. Request-level only in Phase 3 |
 | R14 | Permission and security boundaries | ADR-008 D9; roadmap Phase 10; S0-05; S0-06 | Phase 3 (transport, credentials); Phase 10 (desktop) | Preserved |
-| R15 | Explicit permission before any model or provider switch | ADR-008 D7 as accepted (no silent paid fallback). **D7 proposal** and A1-21 (confirmation for every switch) | Phase 3 (S4 and S5) | **Pending owner decision** (OD-01, OD-07). The accepted D7 currently blocks paid candidates, and §6.3 automatic advance is under review |
-| R16 | No automatic retry or switching after `outcome_unknown` | A1 §6.3 and FO-4; S0-03 §5; S0-07 §3; ADR-008 D7 (accepted text); D7 proposal item 7; AC-8.4 | Phase 3 | Preserved in every version of the text, including the proposal |
+| R15 | Explicit permission before any model, connection or provider switch | ADR-008 D7 proposal §5 and A1-21 (confirmation for every switch) | Phase 3 (S4, S5) | **Pending owner approval** (OD-01, OD-07). The accepted D7 still blocks paid candidates rather than asking |
+| R16 | No automatic retry or switching after `outcome_unknown` | A1 §6.3 and FO-4; S0-03 §5; S0-07 §3; ADR-008 D7 accepted text; D7 proposal §5 item 7; AC-8.4 | Phase 3 | Preserved in every version of the text, including the proposal |
+| R17 | Selected model stays active; alternatives are presented, not applied | ADR-008 D6(b) proposal §4, rule 1; A1-21; FO-13 | Phase 3 (S4, S5) | **Pending owner approval** (OD-04) |
+| R18 | Automatic failover cannot bypass user confirmation | D6(b) and D7 proposals; A1-21; FO-12 | Phase 3 (S5) | **Pending owner approval** (OD-04, OD-07) |
+| R19 | Microphone never open continuously; closed before AI processing; not reopened automatically after a task | Voice proposal §3 (state machine), rules 1–2; V1, V3 | M5b (proposed) | **Proposed, not approved** |
+| R20 | Audio stays local; no audio sent to a provider; no raw audio stored; no transcript in logs | Voice proposal §4; V6 | M5b (proposed) | **Proposed, not approved** |
 
-**Open items from this check:** Q-A (Phase 8 scope: Push-to-Talk and multilingual input, and whether TTS and wake word
-are in or out for the first voice release) is listed in [OWNER-APPROVAL-PACKAGE](OWNER-APPROVAL-PACKAGE.md). It is not one
-of OD-01 to OD-18. Nothing in Phase 3 depends on it.
+**Open items:** voice placement and scope are decided by OD-19 to OD-22 in [OWNER-APPROVAL-PACKAGE](OWNER-APPROVAL-PACKAGE.md).
+Nothing in Phase 3 depends on them.
 
 ---
 
@@ -373,6 +377,8 @@ suite must pass before its catalogue flag changes.
 
 **Goal:** the candidate pipeline (S0-03 §1–3) and the failover engine (S0-03 §4), applied to
 A1-10, A1-11, A1-17, A1-19.
+Proposed (OD-04, A1-21): the pipeline and engine **propose** ranked alternatives and never change the active
+selection without a user confirmation of the exact candidate. Automatic selection (D6(b)) and failover share this rule.
 
 **Files (expected):**
 - **S4:** `providers/candidates.py` **(new)**: build the candidate list from config. Apply the
@@ -658,27 +664,41 @@ Results are recorded in the PR for each step, separately from agent results.
 
 ---
 
-## 11. Unresolved questions (owner decision needed)
+## 11. Owner decisions that affect this plan
 
-1. **D7 — switching and billing (blocking for S4 and S5).** The owner's 2026-12-30 product decision (free
-   and paid models allowed; explicit confirmation before any switch) conflicts with the accepted D7. Decide
-   the D7 proposal, [ADR-008-D7-amendment-proposal.md](../adr/ADR-008-D7-amendment-proposal.md), items
-   Q-D7-1 to Q-D7-6. Until decided, the accepted D7 applies and no paid candidate is routable under
-   `free_only`. The plan does **not** choose the proposal.
-2. **Multiple accounts for one provider (WI-2).** Confirm this is acceptable under each provider's
-   terms of use.
-3. **Model routing as the connection's model list (WI-3).** Confirm that custom model ids are
-   allowed and that they fail with `ModelUnavailableError`, with no failover.
-4. **Branch and PR for implementation.** Continue on `arena/83f5be34-skydive`, or use a new branch
-   and PR for S1.1. PR #18 remains unmerged. Your call, since I may not create a duplicate PR.
-5. **Automatic advance versus confirmation (A1-21).** Approve or reject the replacement of automatic
-   advance in A1 §6.3 with a user confirmation. This is part of item 1 and is listed separately so it can be
-   decided on its own.
-6. **S0 document status and the B2 record.** Confirm whether the S0 documents are approved, and confirm the
-   scope of the 2026-12-29 B2 record in `PROJECT_STATUS.md`. The S0 headers now read "Draft — awaiting
-   approval" (reverted 2026-12-30). Blocking for S1.2 only if you require S0 to be approved first.
-7. **Owner-run live checks.** Confirm you will run the §10 step 7 check for each provider, with your
-   own key, after its adapter lands.
+Full decision table, with recommendations and implementation impact: [OWNER-APPROVAL-PACKAGE](OWNER-APPROVAL-PACKAGE.md),
+OD-01 to OD-23 and Q-A. The recommendations below are **proposed decisions** (owner direction recorded 2026-12-30).
+None is approved until the owner approves implementation in writing.
+
+| Item | Proposed decision | Blocks |
+|---|---|---|
+| OD-01, OD-02, OD-03 | Approve the D6(b) and D7 amendment after final wording review. Option A for `billing_consent`. No standing pre-approval in the MVP | S4, S5 |
+| OD-04, OD-07 | Failover and automatic selection produce proposals; A1-21 replaces automatic advance | S5 |
+| OD-05, OD-06 | Dated, sourced pricing snapshots with expiry. First-paid-use notice | S4 labels; S5 UI |
+| OD-08 | Multiple accounts per provider, subject to verified provider terms | S1.2 (WI-2) |
+| OD-09 | Custom model IDs allowed; clear failure when unavailable | S1.2 (WI-3) |
+| OD-10 | Continue on `arena/83f5be34-skydive` | Process only |
+| OD-11 | Owner-run live check for every adapter | Marking an adapter available |
+| OD-12 | Keep S0 Draft until its approval scope is explicitly confirmed. Do not infer B2 approval | Plan approval record |
+| OD-13 to OD-17 | Usage monitor: proposed scope, admin and management keys deferred, thresholds 70/80/90/100, local SQLite, Gemini Cloud Monitoring deferred | S2 (WI-12), S4 (WI-15) |
+| OD-18 | Circuit-breaker values stay PROVISIONAL until S5 exit tests | S5 exit |
+| OD-19 to OD-22 | Voice: Push-to-Talk milestone M5b; first voice release scope; audio dependency; Phase 8 narrowing | Not Phase 3 |
+| OD-23 | Same-connection retries automatic under the failure policy (A1-19), never after `outcome_unknown` | S5 |
+
+Still open for implementation: the choice of commit and PR process (OD-10) is only a process choice. Owner-run checks
+(OD-11) are needed before an adapter is marked available.
+
+---
+
+## 12. Approval requested
+
+Please approve, or amend, in writing:
+
+- The work items WI-1 to WI-11 and their sprint placement (§3), and the two sub-steps S1.1 and S1.2.
+- The usage monitor work items WI-12 to WI-19 (§13), or defer them.
+- The proposed decisions in §11, and the D6(b) and D7 amendment wording (ADR-008 proposal §4 and §5).
+
+**No implementation code will be written until you approve this plan in writing. M3 stays on hold.**
 
 ---
 
@@ -700,17 +720,3 @@ No work item below starts before owner approval. Each provider read must be re-v
 
 **Not in Phase 3 MVP unless approved:** Gemini usage (no API path, UNAVAILABLE), Cloud Monitoring, OpenAI
 Costs API.
-
----
-
-## 12. Approval requested
-
-Please approve, or amend, in writing:
-
-- The work items WI-1 to WI-11 and their sprint placement (§3).
-- The usage monitor work items WI-12 to WI-19 (§13), or defer them to a later sprint.
-- The two proposed sub-steps S1.1 and S1.2.
-- The answers to §11 items 1 to 7. Items 1 and 5 block S4 and S5. Item 6 blocks nothing in S1.1 and may
-  be deferred. Item 7 blocks the owner-run checks only.
-
-**No implementation code will be written until you approve this plan.**

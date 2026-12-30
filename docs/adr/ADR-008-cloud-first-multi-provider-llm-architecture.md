@@ -2,7 +2,7 @@
 
 - **Status:** Two separate items.
   - **D1–D10 (the accepted architecture):** Accepted, as stated in the project's governing instructions. The original acceptance record and its scope are **not verifiable in this repository**. The 2026-12-29 "B2" entry in `PROJECT_STATUS.md` is an unverified record and is **not** used here as the basis for any approval. No document on this branch changes D1–D10.
-  - **D7 amendment:** **PROPOSED, NOT APPROVED.** See [ADR-008 D7 amendment proposal](ADR-008-D7-amendment-proposal.md). Until the owner approves it in writing, D7 as written above remains the operative text.
+  - **D6(b) and D7 amendment:** **PROPOSED, NOT APPROVED.** D6(b) would present ranked alternatives instead of changing the active selection; D7 would require explicit confirmation before any switch. See [ADR-008 D6(b) and D7 amendment proposal](ADR-008-D7-amendment-proposal.md). Until the owner approves it in writing, the D6 and D7 text above remains operative.
   - **Amendment A1** (`docs/phase3/AMENDMENT-A1-multi-provider-failover.md`): decisions marked APPROVED were owner-reviewed on 2026-12-30. A1-11, A1-14, A1-15 and A1-21 are pending. The implementation plan awaits approval. Numeric defaults in S0-09 §5 are initial, tunable values, and the 24-hour pricing-claim TTL must be checked against a confirmed pricing source before use.
 - **Date:** 2026-12-19
 - **Phase:** 3 — LLM Integration · Sprint 3.0 · task S0

@@ -23,12 +23,15 @@ because no capture code runs.
 - `PROJECT_STATUS.md` lists Phase 8 voice intelligence as "Not started".
 - Phase 3 (provider configuration, credentials, transport, capability registry, selection and
   failover; ADR-008 D10) has no voice scope.
-- Owner decision (2026-12-30): microphone stays disabled and in Phase 8.
+- Earlier owner decision: microphone stays disabled and in Phase 8.
+- Proposed on 2026-12-30 (OD-19 to OD-22, not approved): an earlier milestone **M5b — Push-to-Talk** between M5 and M6,
+  with written responses only and no TTS. See [voice proposal](../roadmap/VOICE-PUSH-TO-TALK-PROPOSAL.md). If approved,
+  this section's phase placement changes. Until then the microphone stays disabled.
 
 Enabling the button now would violate the phase boundary and the owner decision. It would also
 imply a capability that does not exist.
 
-## 3. Requirements for a future implementation (not started)
+## 3. Requirements for a future implementation (not started; proposal in the voice document)
 
 - **Local capture.** Windows microphone access through a local component. Raw audio is not sent
   externally by default.
@@ -59,5 +62,5 @@ None for the microphone. The button remains disabled with its existing tooltip.
 
 ## 7. Decision requested
 
-Confirm that the microphone stays disabled until Phase 8 is approved, and that no audio dependency is
-added before then.
+Confirm that the microphone stays disabled until M5b (or Phase 8) is approved and implemented, and that no audio
+dependency is added before then (OD-19 to OD-21).

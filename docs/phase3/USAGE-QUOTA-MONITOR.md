@@ -1,7 +1,7 @@
 # Provider Usage & Quota Monitor — design and data availability
 
 **Status: PROPOSED. Not approved. Not implemented.** Scope, sprint placement and the
-decisions in §11 need owner approval before any code is written.
+decisions in §11 are proposed decisions. Owner approval is needed before any code is written.
 
 Related: [Amendment A1](AMENDMENT-A1-multi-provider-failover.md),
 [Implementation plan](IMPLEMENTATION-PLAN-A1.md), [S0-04](S0-04-free-only-billing-threat-model.md),
@@ -54,9 +54,7 @@ stored.
 **Retention:** local only, default 30 days, configurable. Deleting the usage history never changes
 credentials or configuration.
 
-**Storage choice:** a local file under the existing app data directory. Whether this is JSON-lines or
-SQLite is an implementation detail. SQLite is in the Python standard library, so it adds no
-dependency. The choice is an open item (§11) only because the file format affects the migration plan.
+**Storage (proposed decision OD-16):** local SQLite database under the existing app data directory, using Python's standard-library `sqlite3` module. No third-party dependency is added. Writes are transactional. Retention and deletion are local actions. This is a proposed decision: owner direction recorded 2026-12-30, final approval pending implementation approval.
 
 ---
 
@@ -175,7 +173,7 @@ The owner's rule: never invent pricing. The billing class is shown with its sour
 
 ## 6. Warning thresholds
 
-Defaults (owner-proposed, PROPOSED until approved): **70 %** normal monitoring · **80 %** warning ·
+Defaults (proposed decision OD-15; owner direction recorded 2026-12-30, final approval pending): **70 %** normal monitoring · **80 %** warning ·
 **90 %** critical · **100 %** exhausted.
 
 Rules:
@@ -195,8 +193,8 @@ Rules:
 1. **No silent switching.** Reaching a threshold, exhausting a quota, or a billing change never moves a
    request to another model, account or provider on its own.
 2. **Explicit confirmation** is required for quota exhaustion, billing changes and provider changes, even
-   when automatic failover is enabled. **PROPOSED**: this is not yet an approved decision. It needs owner
-   approval (§11, and the [D7 proposal](../adr/ADR-008-D7-amendment-proposal.md) for paid switching).
+   when automatic failover is enabled. **PROPOSED**: this is not yet an approved decision. It follows the
+   [ADR-008 D6(b) and D7 proposal](../adr/ADR-008-D7-amendment-proposal.md) (OD-01, OD-04, OD-07): a proposal, never a silent switch.
 3. **Outcome-unknown.** If the previous request's outcome is uncertain, Skydive does not retry and does
    not switch. It explains the uncertainty and waits for the user (A1 §6.3; S0-07 §3).
 4. **Free and paid alike.** The confirmation applies to free and paid alternatives.
@@ -253,7 +251,7 @@ Work items are numbered WI-12 to WI-19 in the [implementation plan](IMPLEMENTATI
 | OpenRouter per-key reads (WI-14) | S4 | OpenRouter adapter (S4) |
 | Thresholds and notices (WI-15) | S4 | WI-12, WI-13, WI-14 |
 | Settings usage dashboard (WI-16) | S4 | WI-12 to WI-15 |
-| OpenAI admin usage and costs, optional (WI-17) | Later, after approval | Admin credential decision (§11) |
+| OpenAI admin usage and costs, optional (WI-17) | Later, after approval | Admin credential deferred (OD-14, §11) |
 | Model-switching dialog (WI-18) | S5 | Candidate pipeline (S4), failover engine (S5) |
 | Orb compact indicator (WI-19) | M5 (panel integration) | WI-15 |
 
@@ -275,33 +273,19 @@ Each must be re-verified at the start of its adapter's sprint.
 
 ---
 
-## 11. Owner decisions required (remaining)
+## 11. Decisions (proposed; final approval pending)
 
-Each item lists the recommendation and what follows from it. Nothing here is approved.
+The owner indicated agreement with the recommendations below on 2026-12-30. They are recorded as **proposed decisions**.
+None is approved until the owner approves implementation in writing.
 
-1. **Scope and sprint placement (WI-12 to WI-19, §9).** *Recommend:* approve WI-12 to WI-16 for S2 and S4 as
-   proposed, WI-18 with S5, WI-19 with M5, and defer WI-17. *Consequence:* the monitor adds work in S2 and S4.
-   It has no dependency outside Phase 3 except the M5 orb placement.
+| ID | Topic | Proposed decision | Consequence |
+|---|---|---|---|
+| **OD-13** | Scope and sprints (WI-12 to WI-19, §9) | WI-12 to WI-16 in S2 and S4; WI-18 in S5; WI-19 in M5; WI-17 deferred | Adds monitoring work in S2 and S4. No new credentials |
+| **OD-14** | Admin key (OpenAI) and management key (OpenRouter balance) | **Deferred.** Optional and not needed for the MVP. OpenAI admin key stays out of the app | OpenAI spend and OpenRouter balance show UNAVAILABLE in the MVP |
+| **OD-15** | Warning thresholds 70 / 80 / 90 / 100 (§6) | Accept. Bounds 50–100, strictly increasing | Notices only. Never changes routing. VERIFIED metrics with a VERIFIED denominator only |
+| **OD-16** | Storage of usage records (§2) | **Local SQLite** via the standard library | Transactional writes; a new local file beside `config.json`; config migration unaffected |
+| **OD-17** | Gemini Cloud Monitoring | **Deferred.** Out of the MVP | Gemini quota, spend and headroom show UNAVAILABLE |
 
-2. **Admin key (OpenAI) and management key (OpenRouter account balance).** *Recommend:* **not in the MVP.**
-   Both stay optional and are deferred (WI-17). No MVP feature requires them. The OpenAI admin key is a
-   high-privilege secret that must never ship. The OpenRouter per-key cap (`GET /api/v1/key`) needs no extra key.
-   *Consequence:* OpenAI spend and OpenRouter account balance show UNAVAILABLE in the MVP.
-
-3. **Threshold defaults 70 / 80 / 90 / 100 (§6).** *Recommend:* approve, with the bounds 50–100 and strictly
-   increasing. *Consequence:* the thresholds only produce notices. They never change routing, and they apply only
-   to verified metrics with a verified denominator.
-
-4. **Local storage format for usage records (WI-12).** *Recommend:* SQLite through Python's standard
-   `sqlite3` module. It is in the standard library, so it needs no new dependency. *Consequence:* transactional
-   writes and simple retention queries. A new file sits beside `config.json`, and the config migration is unaffected.
-   JSON-lines needs no library, but writes and queries are harder to make atomic.
-
-5. **Gemini Cloud Monitoring path.** *Recommend:* out of the MVP. It needs a Google Cloud project and service
-   credentials, which is too heavy for an ordinary user. *Consequence:* Gemini shows UNAVAILABLE for quota,
-   spend and headroom in the MVP.
-
-**Superseded in this document.** Former item 4 (paid-candidate prompts) and former item 5 (automatic failover
-after transient errors) are now decided by the ADR-008 D7 proposal (Q-D7-1 to Q-D7-6) and A1-21. The
-recommended answer under both is: no automatic advance, and a confirmation before every switch
-(see [D7 proposal](../adr/ADR-008-D7-amendment-proposal.md) and [plan §11](IMPLEMENTATION-PLAN-A1.md)).
+**Switching decisions that were previously listed here** (former items "paid-candidate prompts" and "automatic failover
+after transient errors") are now decided in the ADR-008 D6(b) and D7 proposal (OD-01 to OD-06, OD-23) and in A1-21.
+The usage monitor follows that proposal: a VERIFIED quota exhaustion produces a proposal, and ESTIMATED usage never does.
