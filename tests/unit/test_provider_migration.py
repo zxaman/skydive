@@ -450,7 +450,9 @@ def test_a_user_anthropic_item_is_quarantined_and_kept(tmp_path: Path) -> None:
     assert [c.id for c in cfg.resolved_providers] == ["a"]
     # A save keeps the quarantined entry in the file.
     save_provider_items(cfg.providers.items, path)
-    saved_ids = [c["id"] for c in json.loads(path.read_text(encoding="utf-8"))["providers"]["items"]]
+    saved_ids = [
+        c["id"] for c in json.loads(path.read_text(encoding="utf-8"))["providers"]["items"]
+    ]
     assert "old-claude" in saved_ids
 
 

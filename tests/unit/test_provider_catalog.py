@@ -17,7 +17,22 @@ def test_only_openai_has_a_working_adapter_in_this_build() -> None:
     assert available == {"openai"}
 
 
-@pytest.mark.parametrize("kind", ["gemini", "anthropic", "groq"])
+def test_catalogue_lists_exactly_the_four_phase_3_providers() -> None:
+    # AC-5.1: openai available; gemini, groq, openrouter listed but not available.
+    assert [(spec.kind, spec.adapter_available) for spec in CATALOG] == [
+        ("openai", True),
+        ("gemini", False),
+        ("groq", False),
+        ("openrouter", False),
+    ]
+
+
+def test_anthropic_is_not_in_the_catalogue() -> None:
+    # AC-5.2 (A1-01): Anthropic is excluded from Phase 3 and cannot be added.
+    assert get_spec("anthropic") is None
+
+
+@pytest.mark.parametrize("kind", ["gemini", "groq", "openrouter"])
 def test_unimplemented_providers_are_listed_but_marked_unavailable(kind: str) -> None:
     spec = get_spec(kind)
     assert spec is not None

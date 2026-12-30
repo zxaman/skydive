@@ -64,14 +64,14 @@ CATALOG: tuple[ProviderSpec, ...] = (
         unavailable_reason="Adapter not implemented yet. Cannot be configured in this build.",
     ),
     ProviderSpec(
-        kind="anthropic",
-        display_name="Anthropic (Claude)",
+        kind="groq",
+        display_name="Groq",
         adapter_available=False,
         unavailable_reason="Adapter not implemented yet. Cannot be configured in this build.",
     ),
     ProviderSpec(
-        kind="groq",
-        display_name="Groq",
+        kind="openrouter",
+        display_name="OpenRouter",
         adapter_available=False,
         unavailable_reason="Adapter not implemented yet. Cannot be configured in this build.",
     ),
@@ -116,16 +116,17 @@ def validate_api_key(spec: ProviderSpec, raw: str) -> str:
         raise KeyFormatError("The API key is too long.")
     if spec.kind == "openai":
         # Anthropic (sk-ant-…) and OpenRouter (sk-or-v1-…) keys also start with
-        # "sk-". Name the other provider so the user can add it correctly.
+        # "sk-". Name the other provider so the user is not misled. Anthropic is
+        # not supported in this build (A1-01); OpenRouter has no adapter yet.
         if cleaned.startswith("sk-ant-"):
             raise KeyFormatError(
                 "This looks like an Anthropic key, not an OpenAI key. "
-                "Add it as an Anthropic connection when that provider is available."
+                "Anthropic is not supported in this version of Skydive."
             )
         if cleaned.startswith("sk-or-"):
             raise KeyFormatError(
                 "This looks like an OpenRouter key, not an OpenAI key. "
-                "Add it as an OpenRouter connection when that provider is available."
+                "OpenRouter is not available in this version of Skydive yet."
             )
         if not cleaned.startswith("sk-"):
             raise KeyFormatError(

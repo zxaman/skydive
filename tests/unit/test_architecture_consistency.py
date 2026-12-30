@@ -22,9 +22,8 @@ S0_09 = S0_DIR / "S0-09-sprint-plan.md"
 AMENDMENT = S0_DIR / "AMENDMENT-A1-multi-provider-failover.md"
 PROJECT_STATUS = ROOT / "PROJECT_STATUS.md"
 
-#: Provider kinds excluded from Phase 3 by owner decision A1-01. A catalogue entry for
-#: one of these is allowed only while it is unavailable, until the catalogue removal
-#: in the Step P implementation (A1 §8.1) lands.
+#: Provider kinds excluded from Phase 3 by owner decision A1-01. These must not
+#: appear in the catalogue at all (removed in S1.1 WI-5).
 OUT_OF_SCOPE_KINDS = {"anthropic"}
 
 VALID_REGISTER_STATUSES = ("APPROVED", "PROVISIONAL", "CLARIFIED", "APPLIED", "PENDING", "REVERTED")
@@ -161,16 +160,18 @@ def test_implemented_adapters_are_named_in_adr_d4() -> None:
 
 
 def test_catalogue_kinds_are_in_d4_or_explicitly_out_of_scope() -> None:
-    # C7 / A1-01: Anthropic is out of Phase 3 scope. Any catalogue kind outside D4
-    # must be on the explicit out-of-scope list and must have no adapter.
+    # C7 / A1-01: out-of-scope kinds must not appear in the catalogue. Any other
+    # catalogue kind must be named in ADR-008 D4 (or it has no adapter at all).
     d4 = _d4_text().lower()
+    catalogued = {spec.kind for spec in CATALOG}
+    assert not (catalogued & OUT_OF_SCOPE_KINDS), (
+        f"out-of-scope kinds must not be catalogued: {sorted(catalogued & OUT_OF_SCOPE_KINDS)}"
+    )
     for spec in CATALOG:
-        if spec.kind in d4:
-            continue
-        assert spec.kind in OUT_OF_SCOPE_KINDS, f"{spec.kind} is neither in D4 nor out of scope"
-        assert spec.adapter_available is False, (
-            f"{spec.kind} is out of scope and must not have an adapter"
-        )
+        if spec.kind not in d4:
+            assert spec.adapter_available is False, (
+                f"{spec.kind} is not in D4 and must not have an adapter"
+            )
 
 
 def test_anthropic_is_recorded_as_out_of_scope_in_the_amendment() -> None:

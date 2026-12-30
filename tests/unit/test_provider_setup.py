@@ -63,9 +63,15 @@ def test_first_added_provider_is_primary_by_priority() -> None:
 
 
 def test_only_providers_with_an_adapter_can_be_added() -> None:
-    for kind in ("gemini", "anthropic", "groq"):
+    for kind in ("gemini", "groq", "openrouter"):
         with pytest.raises(SetupError, match="no adapter"):
             add_provider(ProvidersConfig(), kind)
+
+
+def test_anthropic_cannot_be_added_because_it_is_not_catalogued() -> None:
+    # AC-5.2 / AC-5.3: a kind outside the catalogue is refused by add_provider.
+    with pytest.raises(SetupError, match="unknown provider"):
+        add_provider(ProvidersConfig(), "anthropic")
 
 
 def test_unknown_provider_kind_is_refused() -> None:
