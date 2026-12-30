@@ -426,6 +426,34 @@ def test_disabled_connections_may_share_a_priority() -> None:
     assert len(cfg.items) == 2
 
 
+# -- AC-5.4 a pre-existing anthropic item is quarantined, not discarded -------------
+
+
+def test_a_user_anthropic_item_is_quarantined_and_kept(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    _write(
+        path,
+        _doc(
+            {
+                "items": [
+                    _conn("a", role="primary"),
+                    _conn("old-claude", kind="anthropic", credential_ref=None, role="secondary"),
+                ]
+            }
+        ),
+    )
+    cfg = AppConfig.load(path)
+    kinds = {c.id: c.kind for c in cfg.providers.items}
+    assert kinds == {"a": "openai", "old-claude": "anthropic"}
+    quarantined = {r.connection.id: r.reason for r in cfg.provider_resolutions if not r.resolved}
+    assert quarantined == {"old-claude": "adapter_unknown"}
+    assert [c.id for c in cfg.resolved_providers] == ["a"]
+    # A save keeps the quarantined entry in the file.
+    save_provider_items(cfg.providers.items, path)
+    saved_ids = [c["id"] for c in json.loads(path.read_text(encoding="utf-8"))["providers"]["items"]]
+    assert "old-claude" in saved_ids
+
+
 # -- AC-1.4 byte verification of the backup -----------------------------------------
 
 
