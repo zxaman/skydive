@@ -1,6 +1,6 @@
 # M3a — Local conversation storage (standalone milestone)
 
-- **Status:** Implemented on branch `arena/83f5be34-skydive` (agent-run verification only). **Not Windows-verified.** Windows results are pending the owner's run.
+- **Status:** Implemented on branch `arena/83f5be34-skydive` at `e5da9eb`. Agent-run (Linux sandbox) verification is in §7. **Owner-run Windows verification on `e5da9eb` (owner-reported, not executed by Arena):** M3a tests 38 passed; full `tests/unit` 1,725 passed, 19 skipped, 1 xfailed, 0 failed; Ruff passed; `mypy --platform win32` passed (44 source files).
 - **Authorisation:** owner written authorisation for M3a implementation, with this specification as the scope.
 - **Placement:** standalone roadmap milestone. It is **not** a sprint in the S0-09 sequence (S0 → S1 → S2 → S3/S4 → S5). It does not alter S0-09.
 - **Decision records:** this milestone does not amend, accept or reject any ADR. ADR-008 (D1–D10, D4, D6(b), D7) and ADR-009 are untouched. A1-01 is untouched.
@@ -81,7 +81,7 @@ Errors: `StoreError` and subclasses `ConversationNotFoundError`, `ConversationUn
 ## 7. Verification plan
 
 - **Agent-run (Linux sandbox):** pytest for the new tests; Ruff; mypy native and `--platform win32` on `src`. Reported as agent-run.
-- **Owner-run (Windows):** the same new test files, plus the full unit suite. **Not yet run. M3a is not Windows-verified until the owner runs it.**
+- **Owner-run (Windows, owner-reported, not executed by Arena) on `e5da9eb`:** M3a tests 38 passed; full `tests/unit` 1,725 passed, 19 skipped, 1 xfailed, 0 failed; Ruff passed; `mypy --platform win32` passed (44 source files).
 
 ## 8. Risks accepted
 
