@@ -287,5 +287,7 @@ None is approved until the owner approves implementation in writing.
 | **OD-17** | Gemini Cloud Monitoring | **Deferred.** Out of the MVP | Gemini quota, spend and headroom show UNAVAILABLE |
 
 **Switching decisions that were previously listed here** (former items "paid-candidate prompts" and "automatic failover
-after transient errors") are now decided in the ADR-008 D6(b) and D7 proposal (OD-01 to OD-06, OD-23) and in A1-21.
-The usage monitor follows that proposal: a VERIFIED quota exhaustion produces a proposal, and ESTIMATED usage never does.
+after transient errors") are addressed in the ADR-008 D6(b) and D7 amendment proposal (OD-01 to OD-06, OD-23) and in A1-21.
+Both are proposed and pending owner approval; neither is approved. Under that proposal, a VERIFIED
+quota exhaustion would produce a proposal, and ESTIMATED usage would never do so. This describes
+the proposal, not approved behaviour.

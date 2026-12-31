@@ -21,6 +21,8 @@ S0_03 = S0_DIR / "S0-03-selection-and-fallback.md"
 S0_09 = S0_DIR / "S0-09-sprint-plan.md"
 AMENDMENT = S0_DIR / "AMENDMENT-A1-multi-provider-failover.md"
 PROJECT_STATUS = ROOT / "PROJECT_STATUS.md"
+OPENAI_ADAPTER = ROOT / "src" / "pc_agent" / "providers" / "openai_adapter.py"
+PYPROJECT = ROOT / "pyproject.toml"
 
 #: Provider kinds excluded from Phase 3 by owner decision A1-01. These must not
 #: appear in the catalogue at all (removed in S1.1 WI-5).
@@ -532,3 +534,96 @@ def test_final_review_wording_matches_the_proposal_for_d6b_and_d7() -> None:
 
 def _flat_text(s: str) -> str:
     return " ".join(s.split())
+
+
+# --- Stage 3 documentation corrections (owner-approved, 2026-12-30) ------------
+# Each test guards one correction so the stale wording cannot return unnoticed.
+
+
+def test_a1_header_does_not_claim_all_decisions_are_approved() -> None:
+    head = _flat(AMENDMENT)[:1200]
+    assert "All A1 decisions are now APPROVED" not in _flat(AMENDMENT)
+    assert "PENDING OWNER (A1-14, A1-15 and A1-21)" in head
+    assert "PROVISIONAL (A1-11)" in head
+    assert "S1.1 is implemented on the feature branch under limited owner authorisation" in head
+
+
+def test_a1_section_8_and_c2_are_accurate() -> None:
+    text = _flat(AMENDMENT)
+    assert "No implementation has started." not in text
+    assert "S1.1 is implemented on the feature branch" in text
+    assert "No S0 header says Draft" not in text
+    assert 'Every S0 header reads "Draft — awaiting approval"' in text
+
+
+def test_adr_008_marks_a1_11_provisional_and_keeps_d1_to_d10_status() -> None:
+    text = _read(ADR_008)
+    assert "A1-11, A1-14, A1-15 and A1-21 are pending." not in text
+    assert "A1-11 is PROVISIONAL. A1-14, A1-15 and A1-21 are pending owner approval." in text
+    # Required substring for the S0 status check, and D1-D10 status unchanged.
+    assert "- **Status:** Two separate items." in text
+    assert "D1\u2013D10 (the accepted architecture):** Accepted" in text
+
+
+def test_adr_008_d6b_clarification_does_not_authorise_automatic_switching() -> None:
+    text = _flat(ADR_008)
+    assert "does not decide whether an active user selection may change automatically" in text
+    assert "does not authorise any automatic change to an active selection" in text
+    # The accepted D6 text is kept verbatim.
+    assert "(b) automatic selection by capability match, billing eligibility, health and" in text
+
+
+def test_adr_008_d4_text_is_unchanged_and_implementation_status_is_noted() -> None:
+    text = _flat(ADR_008).replace("> ", "")  # blockquote markers split the note
+    assert "All four ship in Phase 3." in text
+    assert "OpenAI is currently the only implemented adapter" in text
+
+
+def test_adr_008_repository_facts_match_current_state() -> None:
+    text = _flat(ADR_008)
+    assert "Its current docstring names" not in text
+    assert "No HTTP or LLM library exists anywhere in the" not in text
+    assert "`httpx>=0.27,<1` is implemented" in text
+    assert "No LLM SDK is a dependency." in text
+
+
+def test_usage_monitor_describes_switching_decisions_as_pending() -> None:
+    text = _flat(USAGE_MONITOR)
+    assert "are now decided" not in text
+    assert "Both are proposed and pending owner approval; neither is approved." in text
+    assert "This describes the proposal, not approved behaviour." in text
+
+
+def test_s0_09_has_a_correction_log_and_httpx_status_is_accurate() -> None:
+    text = _read(S0_09)
+    assert "## 6. S1-start correction log" in text
+    assert "added at S2 with an ADR-003 addendum" not in text
+    assert "owner-approved and implemented" in text
+    assert "No ADR-003 httpx addendum is recorded in the repository." in text
+    # Required substring for the S0 status check.
+    row = next(line for line in text.splitlines() if line.startswith("| **S0**"))
+    assert "ADR-008 (`Accepted`" in row and "`Proposed`" not in row
+
+
+def test_project_status_reports_owner_windows_results_as_owner_reported() -> None:
+    text = _flat(PROJECT_STATUS)
+    assert "not Windows-verified" not in text
+    assert "S2 Slice 2 (httpx dependency) not approved (B3)" not in text
+    assert "owner-reported, not executed by Arena" in text
+    assert "1676 passed, 19 skipped, 1 xfailed, 0 failed" in text
+    assert "httpx `>=0.27,<1` is owner-approved and implemented" in text
+
+
+def test_openai_adapter_docstring_names_no_local_models() -> None:
+    text = _read(OPENAI_ADAPTER)
+    doc = text.split('"""')[1]
+    assert "Ollama" not in doc
+    assert "Nemotron" not in doc
+    assert "Local models are out of scope (ADR-008 D1)." in doc
+
+
+def test_httpx_dependency_is_unchanged_and_no_llm_sdk_is_declared() -> None:
+    text = _read(PYPROJECT)
+    assert '"httpx>=0.27,<1",' in text
+    for sdk in ("openai", "anthropic", "litellm", "google-generativeai"):
+        assert f'"{sdk}' not in text, sdk

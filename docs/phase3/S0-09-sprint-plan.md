@@ -8,7 +8,7 @@ this S0 set is explicitly approved.**
 
 | Sprint | Scope | Depends on | Exit gates |
 |---|---|---|---|
-| **S0** | This documentation set + ADR-008 (`Accepted`) + review | — | Docs reviewed; **no code** |
+| **S0** | This documentation set + ADR-008 (`Accepted` for D1–D10; D6(b)/D7 amendment proposed, not approved) + review | — | Docs reviewed; **no code** |
 | **S1** | Config schema (`ProvidersConfig`, S0-01) · adapter registry + quarantine · error taxonomy (`providers/errors.py`) · credential stores + redaction processor + pre-flight (S0-06) · URL validator + flag ladder + import stripping (S0-05) · capability records + pre-flight filter interface (S0-02) · `RequestCheckpoint` types (S0-07) · status vocabulary (S0-04) · durable billing-safety state mechanism decision (S0-04 §8: dispatch markers, outcome receipts, freeze records) | S0 approved | ruff · mypy native+win32 · compileall · focused + full pytest · Windows CredMan smoke |
 | **S2** | `SafeHTTPTransport` (R1/R2/R5, timeouts, size caps, **client pool with bounded lifecycle/concurrency**, S0-05 §5) · **IP pinning (TLS-preserving) — prerequisite for custom-endpoint enablement (S0-05 §3)** · canonical types (S0-08) · `outcome_unknown` classification (S0-07) · OpenAI adapter profile + mock-transport harness · classifier skeleton | S1 | Gates + transport security unit matrix (S0-05 §8) + pinning TLS assertions |
 | **S3** | Gemini native adapter · `list_models` discovery + cache (S0-02 §4) · capability index build | S2 | Gates + Gemini round-trip contract suite |
@@ -37,13 +37,14 @@ S0 ─→ S1 ─→ S2 ─→ S3 ─┐
    (S0-10).
 4. **Mutation tests** for load-bearing gates: free-only P3/P4, capability
    hard filter, checkpoint commit rules (S0-10 §3).
-5. **Dependencies:** single new runtime dependency `httpx>=0.27,<1` added
-   at S2 with an ADR-003 addendum table; no provider SDKs, no LiteLLM, no
+5. **Dependencies:** runtime dependency `httpx>=0.27,<1` is owner-approved and implemented
+   (added in M1, `a4e634a`). No ADR-003 httpx addendum is recorded in the repository. No
+   provider SDKs, no LiteLLM, no
    asyncio, no `verify=False`, no Ollama (ADR-008 non-goals).
 6. **Stale-doc correction at S1 start** (not S0): `providers/__init__.py`
    docstring ("Ollama, Nemotron-compatible") and the `PROJECT_STATUS.md`
    Phase 3 row are updated *with* the S1 work, per standing status-doc
-   practice.
+   practice. Status: see §6.
 
 ## 3. Deliverable checklist per sprint (acceptance pointers)
 
@@ -90,3 +91,25 @@ hotkey/settings-persistence UI beyond provider configuration · changes to
 - The failover engine stays in **S5** (A1-09).
 - Gemini is S3, Groq and OpenRouter are S4. A provider is **supported** only after its adapter contract tests pass and an owner-run live check on Windows.
 - Implementation steps S1.1 and S1.2 are described in [IMPLEMENTATION-PLAN-A1](IMPLEMENTATION-PLAN-A1.md). They need the owner's approval before any code is written.
+
+## 6. S1-start correction log
+
+Records corrections made after S1 work. Windows results are owner-reported, not executed by Arena.
+
+| # | Item | Status | Where |
+|---|---|---|---|
+| 1 | `providers/__init__.py` docstring named Ollama and Nemotron | Completed before this round: already cloud-first on `main` (`fd2b38c`) | `src/pc_agent/providers/__init__.py` |
+| 2 | `openai_adapter.py` docstring listed Ollama and Nemotron as future adapters | Completed: docstring only | `src/pc_agent/providers/openai_adapter.py` |
+| 3 | `PROJECT_STATUS.md` Phase 3 row: stale B2 wording, httpx 'not approved', 'not Windows-verified' | Completed; owner-reported Windows results at `1f7d80e` recorded | `PROJECT_STATUS.md` |
+| 4 | ADR-008 repository facts (placeholder docstring, no HTTP library) | Completed: marked as S0 evidence with current state | `docs/adr/ADR-008-cloud-first-multi-provider-llm-architecture.md` |
+| 5 | httpx dependency wording in §2 item 5 | Completed: owner-approved and implemented; no ADR-003 httpx addendum recorded | this file |
+| 6 | Amendment A1 header, §8 and §10 C2 | Completed | `docs/phase3/AMENDMENT-A1-multi-provider-failover.md` |
+| 7 | Usage monitor §11 'are now decided' | Completed: wording only; proposals remain pending | `docs/phase3/USAGE-QUOTA-MONITOR.md` |
+| 8 | ADR-008 D6(b) clarification on automatic selection | Completed: note only; D6(b) text unchanged | ADR-008 |
+| 9 | Whether D6(b) may change an active selection automatically | Outstanding: owner decision | A1-21; ADR-008 proposal |
+| 10 | Duplicate `credential_ref` values load; no load-time rejection or repair | Outstanding: not approved | `src/pc_agent/providers/config.py` |
+| 11 | Review findings F-3 to F-7 | Outstanding: not fixed | settings and config code |
+| 12 | S2 strict xfail `test_server_error_policy_halts_without_retry_or_failover` | Outstanding: documented | `tests/unit/test_retry_policy_revision2.py` |
+| 13 | `importer.py` does not run the migration hook (A1 §7.3) | Outstanding | `src/pc_agent/providers/importer.py` |
+| 14 | ADR-008 D4 says all four adapters ship in Phase 3; only OpenAI is implemented | Outstanding: status noted in ADR-008; D4 text unchanged; owner to decide | ADR-008 D4 |
+| 15 | Windows verification of S1.1 at `1f7d80e` | Owner-reported (user-reported), not executed by Arena. Credential Manager failure scenarios not manually exercised: pending | `PROJECT_STATUS.md` |

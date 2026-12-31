@@ -3,8 +3,8 @@
 Implements the OpenAI Chat Completions wire format on top of
 :class:`SafeHTTPTransport`. Everything provider-specific lives here. The
 Brain and memory layers only see the canonical types, so other providers
-(Ollama, NVIDIA Nemotron, and any OpenAI-compatible endpoint) can be added
-later without changing them.
+(other cloud providers approved under ADR-008) can be added later without
+changing them. Local models are out of scope (ADR-008 D1).
 
 Slice limits (documented, not hidden):
 

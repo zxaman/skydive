@@ -1,8 +1,9 @@
 # Amendment A1 — Multi-provider model management, priority and failover
 
-**Status: final owner decisions recorded 2026-12-30. All A1 decisions are now APPROVED, except
-A1-11 circuit values, which remain PROVISIONAL. Implementation has NOT started. Implementation
-requires the owner's explicit approval of [the implementation plan](IMPLEMENTATION-PLAN-A1.md).**
+**Status: owner decisions recorded 2026-12-30. The status label of each decision in §3 is
+authoritative: APPROVED, PROVISIONAL (A1-11), or PENDING OWNER (A1-14, A1-15 and A1-21). S1.1 is implemented on the feature branch under limited owner authorisation
+(WI-1, WI-5, WI-6). No later sprint has started. Further implementation requires the owner's
+explicit approval of [the implementation plan](IMPLEMENTATION-PLAN-A1.md).**
 
 - Nothing in ADR-008 D1–D10 is changed. ADR-008 remains `Accepted`.
 - **PROVISIONAL** values are working defaults until implementation tests and documented
@@ -357,7 +358,8 @@ Offline, fixture-based:
 
 The full plan is in [IMPLEMENTATION-PLAN-A1.md](IMPLEMENTATION-PLAN-A1.md). It covers files,
 dependencies, acceptance criteria, tests, risks, rollback and sprint placement for each work item.
-**No implementation has started.**
+**S1.1 is implemented on the feature branch under limited owner authorisation (WI-1, WI-5,
+WI-6). No later sprint has started.**
 
 ---
 
@@ -379,7 +381,7 @@ Automated in `tests/unit/test_architecture_consistency.py`:
 | # | Check | Status |
 |---|---|---|
 | C1 | ADR-008 `Accepted`; D1–D10 headings present | Verified by test |
-| C2 | No S0 header says Draft | Verified by test |
+| C2 | Every S0 header reads "Draft — awaiting approval" | Verified by test |
 | C3 | `UserCancelled` is an approved failure row | Verified by test |
 | C4 | Adapters implemented ⊆ D4 | Verified by test |
 | C5 | `TimeoutError` exposes `outcome_unknown` | Verified by test |

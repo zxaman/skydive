@@ -3,7 +3,7 @@
 - **Status:** Two separate items.
   - **D1–D10 (the accepted architecture):** Accepted, as stated in the project's governing instructions. The original acceptance record and its scope are **not verifiable in this repository**. The 2026-12-29 "B2" entry in `PROJECT_STATUS.md` is an unverified record and is **not** used here as the basis for any approval. No document on this branch changes D1–D10.
   - **D6(b) and D7 amendment:** **PROPOSED, NOT APPROVED.** D6(b) would present ranked alternatives instead of changing the active selection; D7 would require explicit confirmation before any switch. See [ADR-008 D6(b) and D7 amendment proposal](ADR-008-D7-amendment-proposal.md). Until the owner approves it in writing, the D6 and D7 text above remains operative.
-  - **Amendment A1** (`docs/phase3/AMENDMENT-A1-multi-provider-failover.md`): decisions marked APPROVED were owner-reviewed on 2026-12-30. A1-11, A1-14, A1-15 and A1-21 are pending. The implementation plan awaits approval. Numeric defaults in S0-09 §5 are initial, tunable values, and the 24-hour pricing-claim TTL must be checked against a confirmed pricing source before use.
+  - **Amendment A1** (`docs/phase3/AMENDMENT-A1-multi-provider-failover.md`): decisions marked APPROVED were owner-reviewed on 2026-12-30. A1-11 is PROVISIONAL. A1-14, A1-15 and A1-21 are pending owner approval. The implementation plan awaits approval. Numeric defaults in S0-09 §5 are initial, tunable values, and the 24-hour pricing-claim TTL must be checked against a confirmed pricing source before use.
 - **Date:** 2026-12-19
 - **Phase:** 3 — LLM Integration · Sprint 3.0 · task S0
 - **Extends:** ADR-002 (configuration & logging), ADR-003 (repository layout & dependency policy), ADR-006 (single-instance & lifecycle)
@@ -24,14 +24,15 @@ started**; S0 produces documentation only.
 
 Repository facts that shape the design (evidence, not proposals):
 
-- `src/pc_agent/providers/` exists as a placeholder package (single-line
-  docstring). Its current docstring names "Ollama, Nemotron-compatible, cloud"
-  and is **stale relative to these decisions** (cloud-first, no Ollama); it is
-  to be corrected at S1 start, not during S0.
-- `pyproject.toml` runtime dependencies are `pydantic>=2.7,<3`,
-  `pydantic-settings>=2.5,<3`, `structlog>=24,<27`,
-  `PySide6-Essentials>=6.7,<7`. No HTTP or LLM library exists anywhere in the
-  repository (verified by search at S0).
+- Recorded at S0: `src/pc_agent/providers/` was a placeholder package whose docstring
+  named "Ollama, Nemotron-compatible, cloud", which was stale relative to these
+  decisions. It was already corrected on `main` (`fd2b38c`): the package docstring is
+  cloud-first (no local models or Ollama).
+- Recorded at S0: `pyproject.toml` runtime dependencies were `pydantic>=2.7,<3`,
+  `pydantic-settings>=2.5,<3`, `structlog>=24,<27` and `PySide6-Essentials>=6.7,<7`.
+  No HTTP or LLM library existed at S0 (verified by search). Current state: the
+  owner-approved runtime dependency `httpx>=0.27,<1` is implemented (added in
+  `a4e634a`). No LLM SDK is a dependency.
 - The configuration framework (`src/pc_agent/config/settings.py`) already
   provides nested pydantic models, `PC_AGENT_*` environment overrides, a JSON
   file source, strict validation (`extra="forbid"`) and atomic save — Phase 3
@@ -65,6 +66,10 @@ Selection operates on `(connection_id, model_id)` candidates.
 Phase 3. OpenAI, Groq and OpenRouter share an OpenAI-compatible core with
 per-provider profiles; Gemini uses its native API through the same adapter ABC.
 
+> **Implementation status (documentation note, 2026-12-30; D4 text unchanged):** OpenAI is
+> currently the only implemented adapter. Gemini, Groq and OpenRouter are not yet
+> implemented. Anthropic is excluded from Phase 3 (A1-01).
+
 **D5 — Extensible adapter registry and custom OpenAI-compatible endpoints.**
 Adapters resolve through an `AdapterRegistry` (`kind` is a registry key, not a
 closed `Literal` in the persistence schema). A generic `openai-compat` kind
@@ -85,6 +90,11 @@ priority tie-break. Both modes pass the same hard gates (billing, capability,
 quarantine) before scoring.
 
 > **Documentation note (2026-12-30):** the text above is the accepted D6 text and remains operative. A **proposed** replacement for mode (b) is in [ADR-008 D6(b) and D7 amendment proposal](ADR-008-D7-amendment-proposal.md) §4 and is **NOT APPROVED**. Under the proposal, mode (b) would rank and present alternatives without changing the active selection.
+
+> **Clarification (documentation note, 2026-12-30; D6(b) text unchanged):** the accepted D6(b)
+> text does not decide whether an active user selection may change automatically. This document
+> does not authorise any automatic change to an active selection. Any such behaviour requires an
+> approved amendment and owner confirmation (see A1-21, which is pending).
 
 **D7 — Strict free-only default with no silent paid fallback.** Every
 connection carries `billing_consent: free_only | allow_credits | allow_paid`,
