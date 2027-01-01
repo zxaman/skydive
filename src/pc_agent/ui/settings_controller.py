@@ -89,8 +89,8 @@ _UNCONFIRMED_PREVIOUS_RESTORED = (
 )
 _UNCONFIRMED_RESTORE_FAILED = (
     "The configuration could not be confirmed as saved, and the previous API key could not "
-    "be restored. The new key is stored under the same reference. Re-enter the API key "
-    "before use. " + _BACKUP_NOTE
+    "be restored. The new key may still be stored under the same reference. Check the "
+    "provider settings and verify the API key before use. " + _BACKUP_NOTE
 )
 
 

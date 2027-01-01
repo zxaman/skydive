@@ -529,6 +529,34 @@ def test_f5_unexpected_restore_failure_is_reported_as_re_entry_required(
     _no_secret_in(message)
 
 
+def test_f7_uncertain_restore_failure_says_the_key_may_be_stored_and_not_to_re_enter_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Writes: 1 = OLD key at setup, 2 = NEW key rotated in place, 3 = restore (fails).
+    # The failed save writes a file whose bytes differ from the original, so the outcome is
+    # "changed" (uncertain), not "unchanged".
+    store = _ScriptedStore(fail_writes=frozenset({3}))
+    ctl, creds, path = _controller(tmp_path, store)
+    ref = _ref(path)
+    payload = _doc_with_items([{"id": OPENAI, "credential_ref": ref}])
+    monkeypatch.setattr(sc, "save_provider_items", _write_then_raise(payload))
+
+    with pytest.raises(SetupError) as info:
+        ctl.replace_api_key(OPENAI, KEY_NEW)
+
+    message = str(info.value)
+    assert "could not be confirmed as saved" in message
+    assert "could not be restored" in message
+    assert "may still be stored" in message
+    assert "Check the provider settings and verify the API key before use." in message
+    assert "Re-enter" not in message
+    assert "re-enter" not in message.lower()
+    assert "config.json.pre-a1.bak" in message  # backup note kept
+    _no_secret_in(message)
+    assert creds.preflight(ref) == KEY_NEW  # the new key is the one stored
+    assert _ref(path) == ref  # the configuration refers to the same reference
+
+
 def test_f5_unexpected_delete_failure_keeps_the_stored_key_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
