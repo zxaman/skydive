@@ -19,9 +19,9 @@ See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the full phase/milestone tracker.
 
 | | |
 |---|---|
-| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1–S4.4 and S4.5.1 + S4.5.2 merged; S4.5.3 complete, PR #14 open — Windows verification pending) |
+| **Phase** | 2 of 10 — Floating AI Orb (Sprint 2.1 in progress; S0, S1, S2, S3, S4.1–S4.4 and S4.5.1 + S4.5.2 merged; S4.5.3 merged (PR #14, merge `00de095`), Windows verification pending) |
 | **Milestone** | 1 of 5 — Foundation |
-| **Next** | Independent review + Windows 11 verification of PR #14 (S4.5.3 contextual panel UI foundation + signal-shutdown defect fix) |
+| **Next** | Windows 11 verification of S4.5.3 (contextual panel UI foundation + signal-shutdown defect fix, merged via PR #14) |
 
 **Phase 1 delivered:** project structure, dependency management (`pyproject.toml`),
 configuration management, structured logging, centralized error handling, testing
@@ -233,7 +233,7 @@ skydive/
 │   ├── core/              # Planner, executor, orchestrator (Phase 4)
 │   ├── automation/        # Mouse/keyboard/UIA (Phase 5)
 │   ├── verification/      # Visual verification (Phase 6)
-│   ├── voice/             # STT/VAD/TTS (Phase 8)
+│   ├── voice/             # Push-to-Talk input and local STT (proposed M5b; no TTS)
 │   ├── security/          # Permissions, audit (Phase 4/10)
 │   └── storage/           # SQLite persistence (Phase 9)
 ├── tests/unit/            # pytest suite (33 tests, Phase 1)
@@ -252,6 +252,8 @@ skydive/
 | 3 — Actual computer control | 5–6 | Genuinely operates Windows applications |
 | 4 — Productivity & voice | 7–8 | Delegates practical tasks through natural conversation |
 | 5 — Autonomy & release | 9–10 | Distributable Windows AI operator |
+
+**Proposed, not approved:** a voice input milestone, **M5b — Push-to-Talk**, between M5 and M6. Written responses only; no TTS, no continuous listening. See [docs/roadmap/VOICE-PUSH-TO-TALK-PROPOSAL.md](docs/roadmap/VOICE-PUSH-TO-TALK-PROPOSAL.md). Phase 8 scope is under review (OD-22).
 
 ## License
 

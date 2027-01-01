@@ -19,7 +19,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -34,6 +34,14 @@ from pydantic_settings import (
 
 from pc_agent.errors import ConfigError
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
+from pc_agent.providers.migration import (
+    MigrationError,
+    atomic_write_bytes,
+    encode_document,
+    migrate_providers_payload,
+    needs_migration,
+    write_migrated_document,
+)
 from pc_agent.providers.registry import (
     ConnectionResolution,
     resolved_connections,
@@ -255,3 +263,110 @@ class AppConfig(BaseSettings):
                 os.unlink(tmp_name)
             raise
         return target
+
+
+def _top_level_providers_sets_items(value: str) -> bool:
+    """True when a ``PC_AGENT_PROVIDERS`` JSON value would replace the connection list.
+
+    Only the presence of an ``items`` key matters. The value is never returned.
+    Anything that cannot be read as a JSON object counts as controlling, so
+    the list is never edited while it might be overridden.
+    """
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return True
+    if not isinstance(parsed, dict):
+        return True
+    return any(str(key).lower() == "items" for key in parsed)
+
+
+def provider_list_override_vars(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Names of the environment variables that set the provider connection list.
+
+    Detected: ``PC_AGENT_PROVIDERS__ITEMS`` (including indexed forms such as
+    ``PC_AGENT_PROVIDERS__ITEMS__0__LABEL``), and ``PC_AGENT_PROVIDERS`` when its
+    JSON contains ``items``. Matching ignores case, as pydantic-settings does.
+    Other ``PC_AGENT_PROVIDERS__*`` variables, for example ``__SELECTION__MODE``,
+    do not count. Only names are returned, never values.
+    """
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    names: list[str] = []
+    for name, value in env.items():
+        upper = name.upper()
+        if upper == "PC_AGENT_PROVIDERS":
+            if _top_level_providers_sets_items(value):
+                names.append(name)
+        elif upper == "PC_AGENT_PROVIDERS__ITEMS" or upper.startswith(
+            "PC_AGENT_PROVIDERS__ITEMS__"
+        ):
+            names.append(name)
+    return tuple(sorted(names))
+
+
+def _validate_providers_section(section: Mapping[str, Any]) -> None:
+    ProvidersConfig.model_validate(dict(section))
+
+
+def save_provider_items(items: Sequence[ConnectionConfig], path: Path | None = None) -> Path:
+    """Write the provider connection list, changing nothing else on disk.
+
+    ``AppConfig.save`` writes the environment-merged model. A ``PC_AGENT_*``
+    override would then be copied into the file and look like a saved
+    setting. This function reads the raw file, replaces only
+    ``providers.items``, and keeps the file's other ``providers`` keys.
+
+    When the file still holds pre-A1 data (``role``, ``active``,
+    ``selected_model`` or no ``failover``), the A1 migration runs first. The
+    original is backed up to ``config.json.pre-a1.bak`` by exclusive create and
+    verified before it is replaced (A1 §7.4). Otherwise the write is atomic.
+
+    Raises:
+        ConfigError: the file is not a JSON object, cannot be parsed, is from a
+            newer schema version, or the result would be invalid. The file is
+            left unchanged.
+    """
+    overrides = provider_list_override_vars()
+    if overrides:
+        # The list is set by the environment for this session. Writing it would
+        # copy environment-supplied data into the file (F2). Nothing is written.
+        raise ConfigError(
+            f"the provider list is set by environment variable {', '.join(overrides)}; "
+            "the file was not changed"
+        )
+    target = path if path is not None else config_file_path()
+    try:
+        original = target.read_bytes()
+    except FileNotFoundError:
+        original = b""
+    except OSError as exc:
+        raise ConfigError("configuration file could not be read; it was not changed") from exc
+    try:
+        raw = original.decode("utf-8") if original.strip() else ""
+        parsed: Any = json.loads(raw) if raw.strip() else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError("configuration file is not valid JSON; it was not changed") from exc
+    if not isinstance(parsed, dict):
+        raise ConfigError("configuration file is not a JSON object; it was not changed")
+    existing = parsed.get("providers")
+    existing_raw: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    if existing_raw.get("version", 1) != 1:
+        raise ConfigError("configuration file was written by a newer version; it was not changed")
+    legacy = bool(original.strip()) and needs_migration(existing_raw)
+    providers_raw: dict[str, Any] = dict(existing_raw)
+    providers_raw["items"] = [item.model_dump(mode="json") for item in items]
+    providers_raw, _report = migrate_providers_payload(providers_raw)
+    try:
+        ProvidersConfig.model_validate(providers_raw)
+    except ValidationError as exc:
+        raise ConfigError("provider configuration would be invalid; it was not saved") from exc
+    parsed["providers"] = providers_raw
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if legacy:
+        try:
+            write_migrated_document(target, original, parsed, _validate_providers_section)
+        except MigrationError as exc:
+            raise ConfigError(str(exc)) from exc
+    else:
+        atomic_write_bytes(target, encode_document(parsed))
+    return target

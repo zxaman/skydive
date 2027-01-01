@@ -67,6 +67,60 @@ def _events() -> list[dict[str, object]]:
     return records
 
 
+def _orb_summary(limit: int = 40) -> str:
+    """Last *limit* orb_* events, one per line, for failure messages.
+
+    The log is shared across runs, so the tail holds the failing run.
+    Diagnostics only: this never changes what the test asserts.
+    """
+    orb = [r for r in _events() if str(r.get("event", "")).startswith("orb_")]
+    skip = {"event", "timestamp", "level", "logger"}
+    lines = []
+    for r in orb[-limit:]:
+        fields = " ".join(f"{k}={v}" for k, v in r.items() if k not in skip)
+        lines.append(f"  {r.get('timestamp', '?')} {r.get('event')} {fields}")
+    return "orb events (tail):\n" + "\n".join(lines)
+
+
+def _primary_diag(primary: subprocess.Popen[str]) -> str:
+    """Stop the primary (if still running) and report its exit state and stderr.
+
+    Runs only on failure. A Python traceback from the show handler, if one was
+    raised, lands in the primary's stderr, which is otherwise never read.
+    """
+    if primary.poll() is None:
+        primary.kill()
+    try:
+        _out, err = primary.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        return "primary stderr: <unavailable: communicate timed out>"
+    return f"primary returncode={primary.returncode}\nprimary stderr (tail):\n{(err or '')[-2000:]}"
+
+
+def _raw_log_report(limit: int = 60) -> str:
+    """Raw tail of the test's log file, with unparseable lines marked.
+
+    _events() silently skips lines that are not valid JSON. If two processes
+    append at the same moment, a line can be overwritten or merged, and the
+    event then vanishes from the parsed view. This shows the raw lines so
+    such damage is visible. Diagnostics only.
+    """
+    path = _log_path()
+    if not path.exists():
+        return f"log file: {path} (missing)"
+    raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    out = []
+    for line in raw[-limit:]:
+        if not line.strip():
+            continue
+        try:
+            json.loads(line)
+            out.append("  ok  " + line[:300])
+        except json.JSONDecodeError:
+            out.append("  BAD " + repr(line[:300]))
+    return f"log file: {path} ({len(raw)} lines)\n" + "\n".join(out)
+
+
 def _wait_for(predicate, timeout: float) -> list[dict[str, object]]:
     """Poll until *predicate(records)* is non-empty; return the match."""
     deadline = time.monotonic() + timeout
@@ -161,12 +215,15 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
         # AC4+AC6 (part 1): secondary probe — GUI-free contract — and its
         # show_orb request is answered by raising the existing window.
         probe = _run_secondary([sys.executable, "-c", _SECONDARY_PROBE])
-        assert probe.returncode == 0, f"secondary probe rc: {probe.stderr[-800:]}"
+        assert probe.returncode == 0, (
+            f"secondary probe rc={probe.returncode} stderr={probe.stderr[-800:]}\n"
+            + _orb_summary()
+        )
         result_line = next(
             (ln for ln in probe.stdout.splitlines() if ln.startswith("RESULT ")), None
         )
         assert result_line is not None, f"probe output: {probe.stdout!r}"
-        assert "rc=0" in result_line, result_line
+        assert "rc=0" in result_line, f"{result_line}\n" + _orb_summary()
         assert "widget_app=False" in result_line, (
             f"secondary must not create a QApplication: {result_line}"
         )
@@ -188,11 +245,19 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
         assert ipc_first, "ipc orb_window_shown never logged for the probe"
 
         # AC5: a repeated show_orb request must not create another window.
-        second = _run_secondary(
-            [sys.executable, "-m", "pc_agent", "--orb"], timeout=START_TIMEOUT
-        )
+        try:
+            second = _run_secondary(
+                [sys.executable, "-m", "pc_agent", "--orb"], timeout=START_TIMEOUT
+            )
+        except subprocess.TimeoutExpired as exc:
+            err = AssertionError(
+                f"second secondary did not exit within {START_TIMEOUT}s "
+                f"(stderr={str(exc.stderr)[-800:]!r})\n" + _orb_summary()
+            )
+            raise err from exc
         assert second.returncode == 0, (
-            f"second secondary rc={second.returncode} err={second.stderr[-800:]}"
+            f"second secondary rc={second.returncode} err={second.stderr[-800:]}\n"
+            + _orb_summary()
         )
         ipc_second = _wait_for(
             lambda rs: [
@@ -211,7 +276,15 @@ def test_primary_shows_orb_and_ipc_reuses_it() -> None:
                 if r.get("event") == "orb_window_shown" and r.get("source") == "ipc"
             ]
             time.sleep(0.1)
-        assert len(ipc_second) >= 2, f"both show requests must be served: {ipc_second}"
+        if len(ipc_second) < 2:
+            raise AssertionError(
+                f"both show requests must be served: {ipc_second}\n"
+                + _orb_summary()
+                + "\n"
+                + _primary_diag(primary)
+                + "\n"
+                + _raw_log_report()
+            )
 
         # Still exactly one window after repeated IPC.
         all_created = [

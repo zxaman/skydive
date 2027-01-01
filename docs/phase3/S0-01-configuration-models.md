@@ -67,14 +67,16 @@ class ConnectionConfig(BaseModel):
                              "allow_paid"] = "free_only"
     # cost_visibility is deliberately NOT a config field — it is
     # provider-profile-derived (see the §2 note below)
-    priority: int = 100               # lower = preferred (priority mode)
+    priority: int = 100               # lower = preferred; the ONLY ordering field (A1-05)
     enabled: bool = True
+    routing_models: list[str] = []    # ordered; first = primary model (A1-16)
     models: list[ModelConfig]
 
 class SelectionConfig(BaseModel):
     mode: Literal["priority", "auto"] = "priority"
 
 class FailoverConfig(BaseModel):
+    enabled: bool = False             # automatic failover; off by default (A1-07)
     max_attempts: int = 4
     retry_budget_s: float = 30.0
     backoff_base_s: float = 0.5       # jittered exponential

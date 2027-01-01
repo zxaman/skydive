@@ -28,6 +28,7 @@ import structlog
 from pc_agent.errors import ConfigError
 from pc_agent.providers import urls as url_policy
 from pc_agent.providers.capabilities import parse_capabilities
+from pc_agent.providers.catalog import is_routable_kind
 from pc_agent.providers.config import ConnectionConfig, ProvidersConfig
 from pc_agent.providers.errors import UrlValidationError
 
@@ -134,9 +135,19 @@ class AdapterRegistry:
         return sorted(self._factories)
 
 
+_OPENAI_ALLOWED_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
+
+
 def _build_default_registry() -> AdapterRegistry:
     registry = AdapterRegistry()
-    registry.register("openai", BuiltinAdapterProfile(kind="openai", cost_visibility="none"))
+    registry.register(
+        "openai",
+        BuiltinAdapterProfile(
+            kind="openai",
+            cost_visibility="none",
+            allowed_base_hosts=_OPENAI_ALLOWED_HOSTS,
+        ),
+    )
     registry.register("groq", BuiltinAdapterProfile(kind="groq", cost_visibility="none"))
     registry.register(
         "openrouter", BuiltinAdapterProfile(kind="openrouter", cost_visibility="full")
@@ -187,6 +198,17 @@ class ConnectionResolution:
             raise ValueError("resolved connection cannot carry a quarantine reason")
         if not self.resolved and self.reason not in _QUARANTINE_REASONS:
             raise ValueError(f"quarantined connection needs a known reason, got {self.reason!r}")
+
+
+def is_routable(connection: ConnectionConfig) -> bool:
+    """True only when the connection's kind has an implemented adapter in this build.
+
+    WI-6 gate: ``catalog.py`` is the single source of truth (``adapter_available``).
+    The registry only reads it. A catalogued kind without an adapter (Gemini,
+    Groq, OpenRouter) is not routable, and neither is a kind absent from the
+    catalogue (Anthropic, A1-01). Routability is not inferred from prefixes.
+    """
+    return is_routable_kind(connection.kind)
 
 
 def resolved_connections(

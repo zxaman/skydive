@@ -444,6 +444,17 @@ class CredentialService:
             raise CredentialError("refusing to store an empty secret", ref=ref)
         self._store.store(ref, secret)
 
+    def read(self, ref: str) -> str | None:
+        """Return the stored secret, or ``None`` if absent.
+
+        Narrow by design: used only to keep the previous secret during a key
+        replacement, so it can be restored if the configuration save fails
+        (F1). It does not touch the transient-failure counter used by
+        :meth:`preflight`. The value must never be logged or shown.
+        """
+        _check_ref(ref)
+        return self._store.load(ref)
+
     def delete(self, ref: str) -> None:
         _check_ref(ref)
         self._store.delete(ref)

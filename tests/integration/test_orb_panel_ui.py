@@ -178,7 +178,7 @@ def test_idle_presentation_is_truthful() -> None:
 
 def test_controls_are_disabled_and_microphone_unavailable() -> None:
     # Execution controls are disabled; the microphone is explicitly
-    # unavailable in its label; Settings is a disabled entry point.
+    # unavailable in its label; Settings is an enabled entry point (MVP M2).
     body = """
         panel = _open(window)
         pause = _by_name(panel, "btnPause")
@@ -187,17 +187,23 @@ def test_controls_are_disabled_and_microphone_unavailable() -> None:
         stop = _by_name(panel, "btnStop")
         settings = _by_name(panel, "btnSettings")
 
-        for b in (pause, resume, mic, stop, settings):
+        for b in (pause, resume, mic, stop):
             assert not b.isEnabled(), f"{b.objectName()} must be disabled"
-        assert mic.text() == "Mic (unavailable)", mic.text()
+        assert settings.isEnabled(), "btnSettings opens the provider dialog (MVP M2)"
+        assert mic.text() == "Mic", mic.text()
+        assert "not available" in mic.toolTip().lower(), mic.toolTip()
         assert pause.text() == "Pause"
         assert resume.text() == "Resume"
         assert stop.text() == "Stop"
         assert settings.text() == "Settings"
-        # The caption states the disabled reason honestly.
+        # The caption states the disabled reason honestly (exact text, as shipped).
+        expected = (
+            "Pause, Resume and Stop need task execution, which is not built yet. "
+            "Mic is unavailable in this build."
+        )
         captions = [l.text() for l in panel.findChildren(QLabel)
                     if l.objectName() == "sectionCaption"]
-        assert any("Not implemented" in c for c in captions), captions
+        assert captions == [expected], captions
         print("DISABLED_OK")
     """
     _assert_ok(_run_offscreen(_script(body)), "DISABLED_OK")
@@ -210,7 +216,7 @@ def test_no_fake_control_state_transitions() -> None:
     # pins the contract that no handler smuggles in fake transitions.)
     body = """
         panel = _open(window)
-        names = ("btnPause", "btnResume", "btnMicrophone", "btnStop", "btnSettings")
+        names = ("btnPause", "btnResume", "btnMicrophone", "btnStop")
         widgets = [_by_name(panel, n) for n in names]
 
         def snapshot():
@@ -263,7 +269,7 @@ def test_dark_theme_and_compact_size() -> None:
     body = """
         panel = _open(window)
         w, h = panel.width(), panel.height()
-        assert w <= 280 and h <= 320, f"panel too large for a compact control centre: {w}x{h}"
+        assert w <= 360 and h <= 440, f"panel too large for a compact control centre: {w}x{h}"
         # Dark body rendered: centre pixel of the grab is the dark fill.
         grab = panel.grab()
         image = grab.toImage()
@@ -280,3 +286,37 @@ def test_dark_theme_and_compact_size() -> None:
         print("VISUAL_OK")
     """
     _assert_ok(_run_offscreen(_script(body)), "VISUAL_OK")
+
+
+def test_panel_is_resizable_and_controls_never_overlap_or_clip() -> None:
+    # MVP F: the panel grows with the window and keeps every control inside
+    # its bounds, with no two controls overlapping, at the minimum and above.
+    body = """
+        from pc_agent.ui.orb_panel import PANEL_MIN_SIZE
+
+        panel = _open(window)
+        assert panel.minimumSize().width() == PANEL_MIN_SIZE[0]
+        assert panel.maximumSize().width() > PANEL_MIN_SIZE[0], "panel must be resizable"
+
+        names = ("btnPause", "btnResume", "btnMicrophone", "btnStop", "btnSettings")
+        for width, height in (
+            PANEL_MIN_SIZE,
+            (PANEL_MIN_SIZE[0] + 120, PANEL_MIN_SIZE[1] + 80),
+        ):
+            panel.resize(width, height)
+            app.processEvents()
+            bounds = panel.rect()
+            buttons = [_by_name(panel, n) for n in names]
+            for button in buttons:
+                assert bounds.contains(button.geometry()), (
+                    button.objectName(), button.geometry(), bounds,
+                )
+            four = buttons[:4]
+            for i, first in enumerate(four):
+                for second in four[i + 1:]:
+                    assert not first.geometry().intersects(second.geometry()), (
+                        first.objectName(), second.objectName(),
+                    )
+        print("RESPONSIVE_OK")
+    """
+    _assert_ok(_run_offscreen(_script(body)), "RESPONSIVE_OK")

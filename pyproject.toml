@@ -23,6 +23,9 @@ dependencies = [
     # QtCore/QtGui/QtWidgets/QtNetwork - everything the orb, tray and
     # QLocalServer single-instance IPC need. See ADR-003 addendum.
     "PySide6-Essentials>=6.7,<7",
+    # Phase 3 S2 (approved by owner, 2026-12-19): safe HTTP transport for the
+    # first provider adapter (OpenAI). See S0-05 and the MVP plan.
+    "httpx>=0.27,<1",
 ]
 
 [project.optional-dependencies]

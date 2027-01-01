@@ -106,18 +106,20 @@ four-condition gate of [S0-02](S0-02-capability-registry.md) §5.
 |---|---|---|---|---|---|
 | Unsupported capability — 400/404/422 + allowlist phrase + capability exercised + confidence ≥ probable | Proven (response received) | `UnsupportedCapabilityError` | No (same candidate) | Yes — advance (after suspect/refute gate) | **Yes — only class** |
 | Invalid request schema — 400/422, malformed messages/tools JSON, no capability phrase | Proven (response received) | `InvalidRequestError` | No | Only if window-dependent; else surface | No |
-| Context/window overflow — 400 + `context_length_exceeded` / `max_tokens` too large | Proven (response received) | `ContextTooLargeError` | No | Yes — advance candidate | **No** (size ≠ capability) |
+| Context/window overflow — 400 + `context_length_exceeded` / `max_tokens` too large | Proven (response received) | `ContextTooLargeError` | No | Yes — advance only to a candidate with a larger known context window (A1-17) | **No** (size ≠ capability) |
 | Content filter — `content_filter`/safety finish or code | Proven (response received) | `ContentFilterError` | No — do not hammer | No — surface | No |
 | Invalid API key — 401/403 + `invalid_api_key`/`UNAUTHENTICATED` | Proven (response received) | `AuthError` | No | Yes — circuit connection, advance to other accounts | No |
 | Rate limit (transient) — 429 + `Retry-After`/`rate_limit` | Proven (response received) | `RateLimitError` | Yes — backoff within budget | Yes — after budget exhausted | No |
 | Free-tier quota — 429 + remaining=0/quota codes + long reset | Proven (response received) | `QuotaExceededError` | No — until reset (P6 cool-down) | Yes — advance | No |
-| Temporary server failure — 5xx / 529 | Proven (response received) | `ServerError` | Yes — bounded retry-same | Yes — after bounded retries | No |
+| Temporary server failure — 5xx / 529 | Proven (response received); **completion not proven (under review)** | `ServerError` | **No (under review: uncertain, halt)** | **No (under review: halt)** | No |
 | Model unavailable — 404 `model_not_found` | Proven (response received) | `ModelUnavailableError` | No | No — circuit connection/model | No (model-level) |
 | Billing — 402 / `insufficient_balance` | Proven (response received) | billing lane (S0-04 D2) | No | No — freeze/abort under free_only | No |
 | Unexpected redirect — 3xx | Proven (response received) | `UnexpectedRedirectError` | No — non-retryable (S0-05 R1) | No | No |
 | Ambiguous 4xx — 400, no discriminating body | Proven (response received) | `InvalidRequestError` (heuristic) | No — surface | No — surface | **No** (conservative default; `classification_ambiguous` event) |
 | Transport, non-delivery **proven** — connect-phase failure or send-phase proof that no bytes were delivered | **Proven (request not sent)** | `TimeoutError(outcome_unknown=False)` | Yes — free-only eligibility re-checked first | Yes — request never delivered, so replay is safe | No |
 | Transport, delivery **not proven** — after-send read/write/pool timeout, ambiguous send | **Uncertain** | `TimeoutError(outcome_unknown=True)` → `outcome_unknown` | **No — HALT the entire logical request** | **No — HALT (no cross-provider failover either)**; resume only on proven non-delivery (new dispatch subject to safety and eligibility checks) or the four-gated recovery procedure of S0-04 §8 clearing rule (b) that explicitly authorizes continuation; verified idempotency never bypasses an outstanding dispatch marker (S0-07 §3) | No |
+
+> **Under review (2026-12-30, not approved):** the 5xx/529 row is changed to *no retry, no failover; treated as uncertain (`outcome_unknown` policy)*. Processing may already have occurred, so a retry or a failover could repeat work and charges. See [RETRY-SAFETY-PROPOSAL-OD-23](RETRY-SAFETY-PROPOSAL-OD-23.md) revision 2 (§2, §3, §9) and Q-R1.
 
 **Conservative defaults:** ambiguous → not refuting; heuristic → not
 refuting; status-only 400 → not refuting; refutation scope = exercised
