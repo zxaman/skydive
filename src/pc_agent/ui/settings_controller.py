@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 
 from pc_agent.config.settings import (
     AppConfig,
@@ -54,6 +54,110 @@ _CONFIG_FAILED_KEY_STILL_STORED = (
 _MODEL_NOT_LISTED = (
     "Choose a model from the list this provider returned. Test the connection to load that list."
 )
+
+
+_BACKUP_NOTE = "If the file was migrated, the original is kept in config.json.pre-a1.bak."
+_UNCONFIRMED_SAVE = (
+    "The configuration could not be confirmed as saved. Check the provider settings before "
+    "use. " + _BACKUP_NOTE
+)
+_UNCONFIRMED_KEY_KEPT = (
+    "The configuration was written, but the save could not be confirmed. The new key was "
+    "kept. Check the provider settings before use. " + _BACKUP_NOTE
+)
+_UNCONFIRMED_KEY_KEPT_UNKNOWN = (
+    "The configuration could not be read to confirm the save, so its state is unknown. The "
+    "new key was kept. Check the provider settings before use. " + _BACKUP_NOTE
+)
+_UNCONFIRMED_KEY_REMOVED = (
+    "The configuration could not be confirmed as saved. The new key was removed where "
+    "possible. If the provider still shows a key, re-enter it. Check the provider settings "
+    "before use. " + _BACKUP_NOTE
+)
+_UNCONFIRMED_KEY_STILL_STORED = (
+    "The configuration could not be confirmed as saved. The new key could not be deleted "
+    "from Windows Credential Manager and may still be stored there. Remove it manually in "
+    "Credential Manager. Check the provider settings before use. " + _BACKUP_NOTE
+)
+_UNCONFIRMED_NEW_KEPT = (
+    "The configuration could not be confirmed as saved. The new key was kept, because the "
+    "configuration may refer to it. Check the provider settings before use. " + _BACKUP_NOTE
+)
+_UNCONFIRMED_PREVIOUS_RESTORED = (
+    "The configuration could not be confirmed as saved. The previous API key was put back. "
+    "Check the provider settings before use. " + _BACKUP_NOTE
+)
+_UNCONFIRMED_RESTORE_FAILED = (
+    "The configuration could not be confirmed as saved, and the previous API key could not "
+    "be restored. The new key is stored under the same reference. Re-enter the API key "
+    "before use. " + _BACKUP_NOTE
+)
+
+
+class _PersistFailed(SetupError):
+    """A configuration save raised. ``outcome`` says what the file shows afterwards:
+    ``unchanged``, ``changed`` (written, result not verified) or ``unknown`` (could not be
+    compared). Subclasses SetupError so callers that catch SetupError still work."""
+
+    def __init__(self, message: str, outcome: str) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+
+
+def _snapshot(path: Path) -> tuple[bool, bytes | None]:
+    """(readable, bytes) of *path*. A missing file is readable with no bytes."""
+    try:
+        return True, path.read_bytes()
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+
+
+def _outcome_since(baseline: tuple[bool, bytes | None], path: Path) -> str:
+    """ "unchanged", "changed" or "unknown", comparing the file with its earlier bytes."""
+    base_readable, base = baseline
+    if not base_readable:
+        return "unknown"
+    readable, now = _snapshot(path)
+    if not readable:
+        return "unknown"
+    return "unchanged" if now == base else "changed"
+
+
+def _reference_on_disk(path: Path, connection_id: str, ref: str) -> str:
+    """ "referenced", "not_referenced" or "unknown". Every entry of every connection is inspected.
+
+    "referenced" if any valid entry, for any connection, names *ref*. "unknown" for an
+    unreadable or unparseable file, any malformed entry, or duplicate entries for the
+    connection that do not name *ref*. Only a clean "not_referenced" allows deletion.
+    """
+    readable, raw = _snapshot(path)
+    if not readable:
+        return "unknown"
+    if raw is None:
+        return "not_referenced"
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        items = doc["providers"]["items"]
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+        return "unknown"
+    if not isinstance(items, list):
+        return "unknown"
+    # Pass 1: a malformed entry makes the whole result unknown, whatever else the file holds.
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            return "unknown"
+        cref = item.get("credential_ref")
+        if cref is not None and not isinstance(cref, str):
+            return "unknown"
+    # Pass 2: any valid entry naming the credential keeps it, whichever connection owns it.
+    if any(item.get("credential_ref") == ref for item in items):
+        return "referenced"
+    matches = [item for item in items if item.get("id") == connection_id]
+    if len(matches) > 1:
+        return "unknown"  # duplicate entries for this connection, none naming ref
+    return "not_referenced"
 
 
 def _is_shared(providers: ProvidersConfig, connection_id: str, ref: str | None) -> bool:
@@ -151,12 +255,25 @@ class SettingsController:
         except ConfigError:
             raise _UNREADABLE from None
 
+    def _target(self) -> Path:
+        """The configuration file this controller reads and writes (default when unset)."""
+        return self._config_path if self._config_path is not None else config_file_path()
+
     def _persist(self, providers: ProvidersConfig) -> None:
         # Only the connection list is written; env overrides and other keys stay out of the file.
+        path = self._target()
+        baseline = _snapshot(path)
         try:
-            save_provider_items(providers.items, self._config_path)
-        except (ConfigError, OSError):
-            raise SetupError("The configuration could not be saved. Nothing was changed.") from None
+            save_provider_items(providers.items, path)
+        except Exception:
+            # Any failure (known or not) is classified by what the file shows afterwards.
+            outcome = _outcome_since(baseline, path)
+            if outcome == "unchanged":
+                # Nothing was written, so this known message is accurate.
+                raise _PersistFailed(
+                    "The configuration could not be saved. Nothing was changed.", outcome
+                ) from None
+            raise _PersistFailed(_UNCONFIRMED_SAVE, outcome) from None
 
     def listed_models(self, connection_id: str) -> tuple[str, ...]:
         """Models the provider listed in this session's last successful test."""
@@ -211,13 +328,8 @@ class SettingsController:
             new_ref = next(c for c in updated.items if c.id == connection_id).credential_ref
             try:
                 self._persist(updated)
-            except SetupError:
-                if new_ref is not None and not self._delete_quietly(new_ref):
-                    # F-1: never report a clean rollback when the credential survived.
-                    raise SetupError(_CONFIG_FAILED_KEY_STILL_STORED) from None
-                raise SetupError(
-                    "The configuration could not be saved, so the key was not kept."
-                ) from None
+            except _PersistFailed as exc:
+                self._roll_back_new_key(connection_id, new_ref, exc.outcome)
             return
 
         ref = before.credential_ref
@@ -230,8 +342,15 @@ class SettingsController:
         updated = store_api_key(providers, connection_id, secret, self._credentials)
         try:
             self._persist(updated)
-        except SetupError:
+        except _PersistFailed as exc:
+            unconfirmed = exc.outcome != "unchanged"
+            if previous is None and unconfirmed:
+                # The configuration may refer to this reference, and there is no previous key
+                # to put back. Deleting the new key could leave a broken reference, so it is kept.
+                raise SetupError(_UNCONFIRMED_NEW_KEPT) from None
             if not self._restore(ref, previous):
+                if unconfirmed:
+                    raise SetupError(_UNCONFIRMED_RESTORE_FAILED) from None
                 raise SetupError(
                     "The configuration could not be saved, and the previous API key could "
                     "not be restored. The new key is stored under the same reference. "
@@ -242,6 +361,8 @@ class SettingsController:
                 raise SetupError(
                     "The configuration could not be saved, so the key was not kept."
                 ) from None
+            if unconfirmed:
+                raise SetupError(_UNCONFIRMED_PREVIOUS_RESTORED) from None
             raise SetupError(
                 "The configuration could not be saved. The previous API key is still in use."
             ) from None
@@ -268,19 +389,41 @@ class SettingsController:
         new_ref = next(c for c in updated.items if c.id == connection_id).credential_ref
         try:
             self._persist(updated)
-        except SetupError:
-            if new_ref is not None and not self._delete_quietly(new_ref):
-                raise SetupError(_CONFIG_FAILED_KEY_STILL_STORED) from None
+        except _PersistFailed as exc:
+            self._roll_back_new_key(connection_id, new_ref, exc.outcome)
+
+    def _roll_back_new_key(self, connection_id: str, new_ref: str | None, outcome: str) -> NoReturn:
+        """Undo a save whose persist raised, using the file on disk (F-5).
+
+        A new credential that the configuration refers to is kept. One it does not refer to
+        is deleted. If the file cannot be read or parsed, the credential is kept and the
+        outcome is reported as unknown.
+        """
+        if new_ref is not None and outcome != "unchanged":
+            found = _reference_on_disk(self._target(), connection_id, new_ref)
+            if found == "referenced":
+                raise SetupError(_UNCONFIRMED_KEY_KEPT) from None
+            if found == "unknown":
+                raise SetupError(_UNCONFIRMED_KEY_KEPT_UNKNOWN) from None
+        if new_ref is not None and not self._delete_quietly(new_ref):
+            # F-1: never report a clean rollback when the credential survived.
+            raise SetupError(
+                _CONFIG_FAILED_KEY_STILL_STORED
+                if outcome == "unchanged"
+                else _UNCONFIRMED_KEY_STILL_STORED
+            ) from None
+        if outcome == "unchanged":
             raise SetupError(
                 "The configuration could not be saved, so the key was not kept."
             ) from None
+        raise SetupError(_UNCONFIRMED_KEY_REMOVED) from None
 
     def _delete_quietly(self, ref: str) -> bool:
         """Delete a credential used by the first-save rollback. True only if the store
         accepted the delete. Never raises and never logs the secret."""
         try:
             self._credentials.delete(ref)
-        except CredentialError:
+        except Exception:  # F-5: reported as not deleted
             return False
         return True
 
@@ -306,7 +449,7 @@ class SettingsController:
             else:
                 # Direct store write: a previous value is restored exactly as read.
                 self._credentials.store.store(ref, previous)
-        except CredentialError:
+        except Exception:  # F-5: reported as a failed restore
             return False
         return True
 
